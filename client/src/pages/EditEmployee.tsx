@@ -147,6 +147,7 @@ export default function EditEmployee() {
         remoteLoginAuthorized: employee.remoteLoginAuthorized || false,
         biometricDeviceId: employee.biometricDeviceId || "",
         attendanceExempt: employee.attendanceExempt || false,
+        compOffEligible: (employee as any).compOffEligible || false,
       });
     }
   }, [employee]);
@@ -525,17 +526,6 @@ export default function EditEmployee() {
                   </Select>
                   <p className="text-xs text-muted-foreground">Required for Gurgaon employees to use remote/hybrid login</p>
                 </div>
-				<div className="space-y-2">
-                <Label>Deputation – Check-In/Out Allowed</Label>
-                <Select value={formData.deputationCheckInAllowed ? "true" : "false"} onValueChange={(v) => updateField("deputationCheckInAllowed", v === "true")}>
-                  <SelectTrigger data-testid="select-deputationCheckInAllowed"><SelectValue placeholder="Select" /></SelectTrigger>
-                   <SelectContent>
-                   <SelectItem value="false">No (Default – Gurgaon Only)</SelectItem>
-                   <SelectItem value="true">Yes (Deputised – Check-In Enabled)</SelectItem>
-                  </SelectContent>
-                </Select>
-                <p className="text-xs text-muted-foreground">Grant check-in/out access to employees on deputation at non-Gurgaon locations</p>
-              </div>
                 <div className="space-y-2">
                   <Label>Biometric Device ID</Label>
                   <Input value={formData.biometricDeviceId || ""} onChange={(e) => updateField("biometricDeviceId", e.target.value)} placeholder="e.g., 36 (ID from biometric device)" data-testid="input-biometricDeviceId" />
@@ -549,6 +539,17 @@ export default function EditEmployee() {
                       <SelectItem value="true">Yes (VP / Director / MD / CEO)</SelectItem>
                     </SelectContent>
                   </Select>
+                </div>
+                <div className="space-y-2">
+                  <Label>Comp-Off Eligible</Label>
+                  <Select value={(formData as any).compOffEligible ? "true" : "false"} onValueChange={(v) => updateField("compOffEligible", v === "true")}>
+                    <SelectTrigger data-testid="select-compOffEligible"><SelectValue placeholder="Select" /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="false">No (Default)</SelectItem>
+                      <SelectItem value="true">Yes (Can Request Comp-Off)</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <p className="text-xs text-muted-foreground">Allow this employee to submit comp-off requests for working on weekends/holidays</p>
                 </div>
                 <div className="space-y-2">
                   <Label>Employment Type</Label>
