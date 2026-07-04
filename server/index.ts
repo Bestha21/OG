@@ -6,7 +6,8 @@ import { serveStatic } from "./static";
 import { createServer } from "http";
 import { setupAuth, registerAuthRoutes } from "./replit_integrations/auth";
 import { pool } from "./db";
-
+import { storage } from "./storage";
+import { sendNotificationEmail } from "./email";
 
 process.on('SIGHUP', () => {});
 process.on('uncaughtException', (err) => {
@@ -974,6 +975,10 @@ app.use((req, res, next) => {
       END $$;
       DO $$ BEGIN
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS biometric_device_id TEXT;
+      EXCEPTION WHEN OTHERS THEN NULL;
+      END $$;
+	  DO $$ BEGIN
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS probation_reminder_sent_for DATE;
       EXCEPTION WHEN OTHERS THEN NULL;
       END $$;
       DO $$ BEGIN
