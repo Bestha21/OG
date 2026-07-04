@@ -1134,6 +1134,17 @@ function AttendanceLogTab({ currentEmployee, employees, isAdmin, shiftsData, all
     queryKey: ["/api/leaves"],
   });
 
+  const myPmsEntries = attendanceLogs.filter(a => {
+    if (a.employeeId !== currentEmployee?.id) return false;
+    if (a.regularizationStatus === 'approved') return false;
+    // Once a leave is approved for that date, no regularization is needed — hide the row.
+    const hasApprovedLeave = (leaveRequests || []).some(lr =>
+      lr.employeeId === currentEmployee?.id &&
+      lr.status === 'approved' &&
+      lr.startDate <= a.date && lr.endDate >= a.date
+    );
+    if (hasApprovedLeave) return false;
+  
   const employeeShift = useMemo(() => {
     if (!viewingEmployee?.shiftId || !shiftsData?.length) return null;
     return shiftsData.find(s => s.id === viewingEmployee.shiftId) || null;
