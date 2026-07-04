@@ -113,6 +113,7 @@ export const employees = pgTable("employees", {
   actualJoinDate: date("actual_join_date"),
   confirmationDate: date("confirmation_date"),
   probationEndDate: date("probation_end_date"),
+  probationReminderSentFor: date("probation_reminder_sent_for"),
   status: text("status").default("active"),
   bgvStatus: text("bgv_status"),
   highestQualification: text("highest_qualification"),
