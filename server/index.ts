@@ -1332,7 +1332,85 @@ app.use((req, res, next) => {
     console.log(`[BiometricSync] Device ${device.name}: ${processed} records synced, ${errors} errors (from ${records.length} total)`);
     return { synced: processed, errors };
   }
+  async function runProbationReminders() {
+    try {
+      const istOffset = 5.5 * 60 * 60 * 1000;
+      const istNow = new Date(Date.now() + istOffset);
+      const todayStr = istNow.toISOString().split('T')[0];
+      const windowEndStr = new Date(istNow.getTime() + 10 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
 
+      const due = (await pool.query(
+        `SELECT id, employee_code, first_name, last_name, email, reporting_manager_id, probation_end_date
+           FROM employees
+          WHERE status = 'active'
+            AND LOWER(COALESCE(employment_status, '')) = 'probation'
+            AND probation_end_date IS NOT NULL
+            AND probation_end_date >= $1
+            AND probation_end_date <= $2
+            AND (probation_reminder_sent_for IS DISTINCT FROM probation_end_date)`,
+        [todayStr, windowEndStr]
+      )).rows;
+      if (due.length === 0) return;
+
+      const allEmp = (await pool.query(
+        `SELECT id, employee_code, first_name, last_name, email, access_role FROM employees WHERE status = 'active'`
+      )).rows;
+      const hrRecipients = allEmp.filter((e: any) => {
+        const roles = String(e.access_role || '').toLowerCase();
+        return roles.includes('hr'); // matches 'hr' and 'hr_manager'
+      });
+
+      for (const emp of due) {
+        const empName = `${emp.first_name} ${emp.last_name || ''}`.trim();
+        const endDateStr = emp.probation_end_date instanceof Date
+          ? emp.probation_end_date.toISOString().split('T')[0]
+          : String(emp.probation_end_date);
+
+        // Atomically claim this reminder so overlapping runs / multiple instances can't double-send.
+        const claim = await pool.query(
+          `UPDATE employees SET probation_reminder_sent_for = $1
+            WHERE id = $2 AND (probation_reminder_sent_for IS DISTINCT FROM $1)`,
+          [endDateStr, emp.id]
+        );
+        if (claim.rowCount === 0) continue;
+
+        const manager = allEmp.find((e: any) =>
+          e.employee_code === emp.reporting_manager_id || String(e.id) === String(emp.reporting_manager_id)
+        );
+
+        const recipients = new Map<number, any>();
+        hrRecipients.forEach((h: any) => recipients.set(h.id, h));
+        if (manager) recipients.set(manager.id, manager);
+        recipients.set(emp.id, emp);
+
+        for (const [rid, r] of recipients) {
+          const isSelf = rid === emp.id;
+          const title = 'Probation Ending Soon';
+          const message = isSelf
+            ? `Your probation period ends on ${endDateStr}.`
+            : `${empName} (${emp.employee_code}) — probation period ends on ${endDateStr}. Please initiate the confirmation review.`;
+          try {
+            await (storage as any).createNotification({ employeeId: rid, title, message, type: 'probation_reminder' });
+          } catch (e: any) {
+            console.error(`[ProbationReminder] Notification failed for #${rid}:`, e?.message);
+          }
+          if (r.email) {
+            const body = isSelf
+              ? `<p>Dear ${empName},</p><p>This is a reminder that your probation period ends on <strong>${endDateStr}</strong>.</p>`
+              : `<p>Dear ${r.first_name || 'Team'},</p><p>The probation period of <strong>${empName}</strong> (${emp.employee_code}) ends on <strong>${endDateStr}</strong>.</p><p>Please initiate the confirmation review.</p>`;
+            sendNotificationEmail(r.email, 'Probation Ending Soon - FCT Energy', 'Probation Ending Soon', body).catch(() => {});
+          }
+        }
+
+        console.log(`[ProbationReminder] Sent for ${empName} (${emp.employee_code}), ends ${endDateStr}, ${recipients.size} recipient(s)`);
+      }
+    } catch (e: any) {
+      console.error('[ProbationReminder] Error:', e?.message);
+    }
+  }
+
+  setTimeout(() => runProbationReminders(), 20000);
+  setInterval(() => runProbationReminders(), 6 * 60 * 60 * 1000);
   async function runBiometricAutoSync() {
     try {
       const result = await pool.query(
