@@ -1880,6 +1880,18 @@ app.delete("/api/departments/:id", async (req, res) => {
       const storedReason = regType === 'late_login' ? `[Late Login] ${reason}` : reason;
 
       let record = attendanceId ? await storage.getAttendanceById(attendanceId) : null;
+		// Block regularization when an approved leave already covers the target date
+      const regTargetDate = date || record?.date;
+      if (regTargetDate && currentEmployee) {
+        const approvedLeaves = await storage.getLeaveRequests(currentEmployee.id, 'approved');
+        const coveredByLeave = approvedLeaves.some(
+          (l: any) => l.startDate <= regTargetDate && l.endDate >= regTargetDate
+        );
+        if (coveredByLeave) {
+          return res.status(400).json({ message: `An approved leave already covers ${regTargetDate}, so regularization is not required.` });
+        }
+      }
+	
 
       // Late login path — must have existing record with check-in after 9:30 AM
       if (regType === 'late_login') {
@@ -1971,6 +1983,8 @@ app.delete("/api/departments/:id", async (req, res) => {
       res.status(500).json({ message: err.message });
     }
   });
+
+	
     // Employee cancels their own pending regularization request
   app.delete("/api/attendance/regularize/:id", async (req, res) => {
     try {
