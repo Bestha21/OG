@@ -1,6 +1,7 @@
 import { useState, useMemo } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useEntity } from "@/lib/entityContext";
+import { useCurrentEmployee } from "@/hooks/use-employees";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -13,7 +14,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { 
   CalendarPlus, CheckCircle, XCircle, Calendar, Clock, 
   Gift, AlertTriangle, Plus, Shield, FileText,
-  CalendarDays, Heart, Baby, Award, Info, Search, Users, User
+  CalendarDays, Heart, Baby, Award, Info, Search, Users, User, Download
 } from "lucide-react";
 import { format } from "date-fns";
 import { useToast } from "@/hooks/use-toast";
@@ -37,6 +38,15 @@ const LEAVE_POLICY = [
     carryForward: "No (lapses at year-end & on exit)", encashment: "No",
     clubbing: "Only with CO & LWP", sandwich: "No", noticePeriod: "No",
     color: "bg-blue-500", bgColor: "bg-blue-50", textColor: "text-blue-700"
+  },
+  {
+    code: "GL", name: "General Leave", entitlement: 6.5, icon: Calendar,
+    credited: "Bi-Annually (3.25 days on 1st Jan & 1st Jul)", halfDay: true, probation: true,
+    onJoining: "Pro-rata basis", maxAtOnce: "Max 02 days",
+    carryForward: "No (lapses at year-end & on exit)", encashment: "No",
+    clubbing: "Only with CO & LWP", sandwich: "No", noticePeriod: "No",
+    color: "bg-teal-500", bgColor: "bg-teal-50", textColor: "text-teal-700",
+    consultantOnly: true
   },
   {
     code: "SL", name: "Sick Leave", entitlement: 7, icon: AlertTriangle,
@@ -85,6 +95,7 @@ const LEAVE_POLICY = [
 const BASE_LEAVE_TYPE_OPTIONS = [
   { value: "earned", label: "Earned Leave (EL)" },
   { value: "casual", label: "Casual Leave (CL)" },
+  { value: "general", label: "General Leave (GL)", consultantOnly: true },
   { value: "sick", label: "Sick Leave (SL)" },
   { value: "bereavement", label: "Bereavement Leave (BL)" },
   { value: "paternity", label: "Paternity Leave (PL)", gender: "male" },
@@ -129,7 +140,7 @@ export default function Leaves() {
   const [memberSearch, setMemberSearch] = useState("");
   const [selectedMemberId, setSelectedMemberId] = useState<number | null>(null);
 
-  const { entityFilterParam, selectedEntityIds } = useEntity();
+  const { entityFilterParam, selectedEntityIds, entities } = useEntity();
   const { data: employees } = useQuery<Employee[]>({
     queryKey: ["/api/employees", selectedEntityIds],
     queryFn: async () => {
@@ -151,10 +162,14 @@ export default function Leaves() {
     queryKey: ["/api/leave-types"],
   });
 
-  const currentEmployee = employees?.find(e => e.email?.toLowerCase() === user?.email?.toLowerCase());
+  const { data: selfEmployee } = useCurrentEmployee();
+  const currentEmployee = selfEmployee ?? employees?.find(e => e.email?.toLowerCase() === user?.email?.toLowerCase());
   const userRoles = (currentEmployee?.accessRole || "employee").split(",").map((r: string) => r.trim());
   const isAdmin = userRoles.includes("admin") || userRoles.includes("hr") || userRoles.includes("hr_manager");
-  const isManager = !isAdmin && employees?.some(e => e.reportingManagerId === currentEmployee?.employeeCode);
+  const isManager = !isAdmin && employees?.some(e =>
+    e.reportingManagerId === currentEmployee?.employeeCode ||
+    String(e.reportingManagerId) === String(currentEmployee?.id)
+  );
   const hasReportees = isAdmin || isManager;
 
   const { data: leaveBalances } = useQuery<LeaveBalance[]>({
@@ -223,7 +238,7 @@ export default function Leaves() {
   const activeBalances = viewMode === "self" ? leaveBalances : viewTargetBalances;
 
   const leaveTypeCodeMap: Record<string, string> = {
-    earned: "EL", casual: "CL", sick: "SL",
+    earned: "EL", casual: "CL", general: "GL", sick: "SL",
     bereavement: "BL", paternity: "PL", maternity: "ML", comp_off: "CO", lop: "LOP"
   };
 
@@ -251,7 +266,11 @@ export default function Leaves() {
         if (lt) {
           const accrued = parseFloat((bal as any).accrued || "0");
           const opening = parseFloat((bal as any).opening || "0");
-          const total = (opening + accrued) > 0 ? (opening + accrued) : (lt.annualAllowance || 0);
+          const arrears = parseFloat((bal as any).arrears || "0");
+          // A balance row is authoritative: total = opening + accrued + arrears.
+          // Only fall back to the annual allowance for legacy rows with no data at all (no opening/accrued/arrears).
+          const hasData = (opening + accrued) > 0 || arrears !== 0;
+          const total = hasData ? (opening + accrued + arrears) : (lt.annualAllowance || 0);
           // Count used days from actual approved leave requests (always accurate)
           const used = approvedThisYear
             .filter(l => l.leaveTypeId === lt.id || l.leaveType === lt.code || leaveTypeCodeMap[l.leaveType] === lt.code)
@@ -262,6 +281,16 @@ export default function Leaves() {
             balance: remaining,
             total,
           };
+        }
+      }
+      // If the employee has balance rows, accrual-tracked types (EL/CL/SL/GL) without a row
+      // have no earned balance yet — show 0, not the full annual allowance.
+      for (const code of ["EL", "CL", "SL", "GL"]) {
+        if (!map[code]) {
+          const usedDays = approvedThisYear
+            .filter(l => l.leaveType === code || leaveTypeCodeMap[l.leaveType] === code)
+            .reduce((sum, l) => sum + parseFloat(l.days || "1"), 0);
+          map[code] = { used: usedDays, balance: 0, total: usedDays };
         }
       }
     } else if (leaveTypesDb && empLeaves.length > 0) {
@@ -298,7 +327,7 @@ export default function Leaves() {
     return [];
   };
 
-  const viewLeaves = getViewLeaves();
+  const viewLeaves = getViewLeaves().slice().sort((a, b) => (b.startDate || '').localeCompare(a.startDate || ''));
   const viewBalanceMap = buildBalanceMap(
     activeBalances,
     viewMode === "self" ? viewLeaves : viewLeaves
@@ -306,7 +335,6 @@ export default function Leaves() {
 
   const myLeaves = leaves?.filter(l => l.employeeId === currentEmployee?.id) || [];
   const selfBalanceMap = buildBalanceMap(leaveBalances, myLeaves);
-  const activeBalanceMap = viewMode === "self" ? selfBalanceMap : viewBalanceMap;
 
   const pendingCompOffs = (allCompOffRequests || []).filter((r: any) => {
     if (r.status !== 'pending') return false;
@@ -337,18 +365,28 @@ export default function Leaves() {
     return leaveEmp?.reportingManagerId === currentEmployee?.employeeCode;
   }) || [];
 
-  const rawGender = (currentEmployee?.gender || '').toString().trim().toLowerCase();
+  const leaveTargetEmployee = viewTargetEmployee || currentEmployee;
+  const rawGender = (leaveTargetEmployee?.gender || '').toString().trim().toLowerCase();
   const employeeGender =
     rawGender.startsWith('f') ? 'female' :
     rawGender.startsWith('m') ? 'male' :
     '';
-  const isProbation = (currentEmployee?.employmentStatus || '').toLowerCase() === 'probation';
-  const joinDate = currentEmployee?.joinDate ? new Date(currentEmployee.joinDate) : null;
+  const joinDate = leaveTargetEmployee?.joinDate ? new Date(leaveTargetEmployee.joinDate) : null;
   const daysSinceJoining = joinDate ? Math.floor((new Date().getTime() - joinDate.getTime()) / (1000 * 60 * 60 * 24)) : 999;
+  // EL/ML/PL eligibility is based on completing 180 days of service from join date,
+  // NOT on probation status.
+  const isBelow180Days = viewMode === "self" && daysSinceJoining < 180;
 
+  const targetEntityText = ((leaveTargetEmployee as any)?.entity || '').toString().toLowerCase();
+  const targetEntityLinked = (entities?.find(en => en.id === (leaveTargetEmployee as any)?.entityId)?.name || '').toLowerCase();
+  const isConsultantEntityEmp = targetEntityText.includes('consult') || targetEntityLinked.includes('consult');
+
+  const activeBalanceMap = viewMode === "self" ? selfBalanceMap : viewBalanceMap;
   const leaveTypeOptions = BASE_LEAVE_TYPE_OPTIONS.filter(opt => {
+    if ((opt as any).consultantOnly && !isConsultantEntityEmp) return false;
     if (!opt.gender) {
       if (opt.value === 'casual' && viewMode === "self" && isOnNoticePeriod) return false;
+      if (opt.value === 'general' && viewMode === "self" && isOnNoticePeriod) return false;
       if (opt.value === 'comp_off' && viewMode === "self" && isOnNoticePeriod) return false;
       return true;
     }
@@ -360,6 +398,7 @@ export default function Leaves() {
   });
 
   const filteredLeavePolicy = LEAVE_POLICY.filter((p: any) => {
+    if (p.consultantOnly && !isConsultantEntityEmp && !isAdmin) return false;
     if (!p.gender) return true;
     if (isAdmin) return true;
     if (employeeGender === 'female') return p.gender === 'female';
@@ -367,7 +406,7 @@ export default function Leaves() {
   });
 
   const LEAVE_TYPE_TO_CODE: Record<string, string> = {
-    earned: "EL", casual: "CL", sick: "SL",
+    earned: "EL", casual: "CL", general: "GL", sick: "SL",
     bereavement: "BL", paternity: "PL", maternity: "ML",
     comp_off: "CO", lop: "LOP",
   };
@@ -383,7 +422,10 @@ export default function Leaves() {
     while (cursor <= e) {
       const dow = cursor.getDay();
       const ds = cursor.toISOString().split('T')[0];
-      if (dow !== 0 && dow !== 6 && !holidayDates.has(ds)) count++;
+      // Weekly off = Sundays + 2nd/4th Saturdays (1st/3rd/5th Saturdays are working days)
+      const satOrdinal = Math.ceil(cursor.getDate() / 7);
+      const isWeeklyOff = dow === 0 || (dow === 6 && (satOrdinal === 2 || satOrdinal === 4));
+      if (!isWeeklyOff && !holidayDates.has(ds)) count++;
       cursor.setDate(cursor.getDate() + 1);
     }
     return count > 0 ? count : 1;
@@ -411,16 +453,17 @@ export default function Leaves() {
       }
       if (leaveType === 'earned') {
         const elBalance = activeBalanceMap['EL']?.balance ?? 0;
-        if (viewMode === "self" && isProbation) throw new Error("Earned Leave will be available after completing 180 days of service.");
         if (viewMode === "self" && isOnNoticePeriod) throw new Error("Earned Leave is not available during notice period.");
-        if (daysSinceJoining < 180 && elBalance <= 0) throw new Error(`Earned Leave will be available after completing 180 days of service (${Math.max(0, 180 - daysSinceJoining)} days remaining).`);
+        // Eligibility is evaluated at the leave START date (matches server rule)
+        const daysAtStart = joinDate && startDate ? Math.floor((new Date(startDate).getTime() - joinDate.getTime()) / (1000 * 60 * 60 * 24)) : 999;
+        if (viewMode === "self" && daysAtStart < 180) throw new Error(`Earned Leave will be available after completing 180 days of service (${Math.max(0, 180 - daysAtStart)} more day(s) from the selected start date).`);
       }
 
       if (leaveType === "sick" && !isHalfDay && startDate && endDate) {
         const s = new Date(startDate);
         const e = new Date(endDate);
         const d = Math.ceil((e.getTime() - s.getTime()) / (1000 * 60 * 60 * 24)) + 1;
-        if (d > 1 && !medicalCertificateUrl && !medicalCertificateFile) {
+        if (d > 1 && !medicalCertificateFile) {
           throw new Error("Medical certificate is required for sick leave of more than 1 day");
         }
       }
@@ -433,7 +476,6 @@ export default function Leaves() {
       formData.append("reason", reason || "");
       if (isHalfDay) formData.append("days", "0.5");
       if (isHalfDay) formData.append("halfDayPeriod", halfDayPeriod);
-      if (leaveType === "sick" && medicalCertificateUrl) formData.append("medicalCertificateUrl", medicalCertificateUrl);
       if (leaveType === "sick" && medicalCertificateFile) formData.append("medicalCertificateFile", medicalCertificateFile);
 
       const res = await fetch("/api/leaves", {
@@ -442,8 +484,11 @@ export default function Leaves() {
         body: formData,
       });
       if (!res.ok) {
-        const err = await res.json().catch(() => ({ message: "Failed to submit leave" }));
-        throw new Error(err.message || "Failed to submit leave");
+        const fallback = res.status === 413
+          ? "The attached file is too large for the server. Please compress it (under 5 MB) and try again."
+          : `Failed to submit leave (server error ${res.status})`;
+        const err = await res.json().catch(() => ({ message: fallback }));
+        throw new Error(err.message || fallback);
       }
       return res;
     },
@@ -493,6 +538,30 @@ export default function Leaves() {
     }
   });
 
+  const uploadCertMutation = useMutation({
+    mutationFn: async ({ leaveId, file }: { leaveId: number; file: File }) => {
+      const formData = new FormData();
+      formData.append("medicalCertificateFile", file);
+      const res = await fetch(`/api/leaves/${leaveId}/medical-certificate`, {
+        method: "POST",
+        body: formData,
+        credentials: "include",
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.message || "Upload failed");
+      }
+      return res.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/leaves"] });
+      toast({ title: "Medical certificate attached", description: "Your approver can now view it." });
+    },
+    onError: (err: any) => {
+      toast({ title: "Failed to attach certificate", description: err.message, variant: "destructive" });
+    }
+  });
+
   const applyCompOffMutation = useMutation({
     mutationFn: async () => {
       if (!compOffWorkDate) throw new Error("Work date is required");
@@ -510,7 +579,8 @@ export default function Leaves() {
       setCompOffWorkDate("");
       setCompOffHours("8");
       setCompOffReason("");
-      toast({ title: "Comp-Off request submitted successfully" });
+      setViewMode("self");
+      toast({ title: "Comp-Off request submitted. Pending approval from your reporting manager." });
     },
     onError: (err: any) => {
       toast({ title: "Failed to submit comp-off request", description: err.message, variant: "destructive" });
@@ -549,7 +619,7 @@ export default function Leaves() {
   });
 
   const cancelCompOffMutation = useMutation({
-    mutationFn: async (id) => {
+    mutationFn: async (id: number) => {
       return apiRequest("POST", `/api/comp-off-requests/${id}/cancel`, {});
     },
     onSuccess: () => {
@@ -557,13 +627,14 @@ export default function Leaves() {
       queryClient.invalidateQueries({ queryKey: ["/api/my-comp-off-balance"] });
       toast({ title: "Comp-Off request cancelled" });
     },
-    onError: (err) => {
+    onError: (err: any) => {
       toast({ title: "Failed to cancel", description: err.message, variant: "destructive" });
     }
   });
 
   const getViewCompOffs = () => {
     if (viewMode === "self") {
+      // Admins have no personal comp-off requests — show all by default
       if (isAdmin) return allCompOffRequests || [];
       return myCompOffRequests || [];
     }
@@ -680,13 +751,13 @@ export default function Leaves() {
       );
     }*/
     const bMap = viewMode === "self" ? selfBalanceMap : viewBalanceMap;
-    const showProbationInfo = viewMode === "self" && isProbation;
+    const showProbationInfo = isBelow180Days;
     return (
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
         {filteredLeavePolicy.map(leave => {
           const bal = bMap[leave.code];
           const used = bal?.used || 0;
-          const total = bal?.total || leave.entitlement || 0;
+          const total = bal ? bal.total : (leave.entitlement || 0);
           const remaining = bal?.balance ?? (total - used);
           const showProbationLock = showProbationInfo && !leave.probation;
           return (
@@ -702,7 +773,7 @@ export default function Leaves() {
                 )}
                 <p className="text-xs text-slate-400 mt-1">
                   {showProbationLock ? (
-                    <span className="text-amber-600 flex items-center gap-1"><Shield className="w-3 h-3" /> Probation</span>
+                    <span className="text-amber-600 flex items-center gap-1"><Shield className="w-3 h-3" /> After 180 days</span>
                   ) : (
                     leave.entitlement ? `${remaining} remaining` : 'As applicable'
                   )}
@@ -720,7 +791,7 @@ export default function Leaves() {
       <div className="flex justify-between items-center">
         <div>
           <h1 className="text-2xl font-bold text-slate-900" data-testid="text-page-title">Leave Management</h1>
-          <p className="text-slate-500">FC TecNergy Pvt. Ltd. - Leave Policy</p>
+          <p className="text-slate-500">FC TecNrgy Pvt. Ltd. - Leave Policy</p>
         </div>
         <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
           <DialogTrigger asChild>
@@ -734,7 +805,6 @@ export default function Leaves() {
               <DialogTitle>Apply for Leave</DialogTitle>
             </DialogHeader>
             <form className="space-y-4 mt-4" onSubmit={(e) => { e.preventDefault(); applyLeaveMutation.mutate(); }}>
-
               <div className="space-y-2">
                 <label className="text-sm font-medium">Leave Type</label>
                 <Select value={leaveType} onValueChange={setLeaveType}>
@@ -751,11 +821,9 @@ export default function Leaves() {
                 </Select>
                 {leaveType === 'earned' && (() => {
                   const elBalance = activeBalanceMap['EL']?.balance ?? 0;
-                  if (viewMode === "self" && isProbation)
-                    return <div className="p-2 bg-amber-50 border border-amber-200 rounded text-xs text-amber-800"><Info className="w-3 h-3 inline mr-1" />Earned Leave will be available after completing 180 days of service.</div>;
                   if (viewMode === "self" && isOnNoticePeriod)
                     return <div className="p-2 bg-amber-50 border border-amber-200 rounded text-xs text-amber-800"><Info className="w-3 h-3 inline mr-1" />Earned Leave is not available during notice period.</div>;
-                  if (daysSinceJoining < 180 && elBalance <= 0)
+                  if (isBelow180Days)
                     return <div className="p-2 bg-blue-50 border border-blue-200 rounded text-xs text-blue-800"><Info className="w-3 h-3 inline mr-1" />Earned Leave will be available after completing 180 days of service ({Math.max(0, 180 - daysSinceJoining)} days remaining).</div>;
                   if (elBalance <= 0)
                     return <div className="p-2 bg-amber-50 border border-amber-200 rounded text-xs text-amber-800"><Info className="w-3 h-3 inline mr-1" />No Earned Leave balance available. You may apply as Loss of Pay.</div>;
@@ -824,18 +892,13 @@ export default function Leaves() {
                     Medical certificate required for SL of more than 1 day (MBBS/MD from registered hospital/clinic with proper sign and seal)
                   </div>
                   <div className="space-y-2">
-                    <label className="text-sm font-medium">Medical Certificate URL / Reference {!isHalfDay && startDate && endDate && (() => { const s = new Date(startDate); const e = new Date(endDate); const d = Math.ceil((e.getTime()-s.getTime())/(1000*60*60*24))+1; return d > 1 ? <span className="text-red-500">*</span> : null; })()}</label>
+                    <label className="text-sm font-medium">Medical Certificate {!isHalfDay && startDate && endDate && (() => { const s = new Date(startDate); const e = new Date(endDate); const d = Math.ceil((e.getTime()-s.getTime())/(1000*60*60*24))+1; return d > 1 ? <span className="text-red-500">*</span> : null; })()}</label>
                     <div className="space-y-2">
-                      <Input
-                        type="text"
-                        value={medicalCertificateUrl}
-                        onChange={(e) => setMedicalCertificateUrl(e.target.value)}
-                        placeholder="Paste document link or reference number"
-                        data-testid="input-medical-certificate"
-                      />
+                      {/* URL / reference-text option removed: certificates must be uploaded
+                          as files so they are stored in the database and viewable by approvers. */}
                       <Input
                         type="file"
-                        accept="image/*,.pdf"
+                        accept=".pdf,.jpg,.jpeg,.png,.webp"
                         onChange={(e) => setMedicalCertificateFile(e.target.files?.[0] || null)}
                         data-testid="input-medical-certificate-file"
                       />
@@ -893,10 +956,24 @@ export default function Leaves() {
           <div className="space-y-4">
             <Card data-testid="card-leave-history">
               <CardHeader>
-                <CardTitle className="flex items-center gap-2">
-                  <FileText className="w-5 h-5 text-primary" />
-                  {viewMode === "self" ? "My Leave History" : viewMode === "all" ? `All ${isAdmin ? "Employee" : "Reportee"} Leave History` : viewTargetEmployee ? `${viewTargetEmployee.firstName} ${viewTargetEmployee.lastName || ''}'s Leave History` : "Select a member"}
-                </CardTitle>
+                <div className="flex items-center justify-between">
+                  <CardTitle className="flex items-center gap-2">
+                    <FileText className="w-5 h-5 text-primary" />
+                    {viewMode === "self" ? "My Leave History" : viewMode === "all" ? `All ${isAdmin ? "Employee" : "Reportee"} Leave History` : viewTargetEmployee ? `${viewTargetEmployee.firstName} ${viewTargetEmployee.lastName || ''}'s Leave History` : "Select a member"}
+                  </CardTitle>
+                  {viewLeaves.length > 0 && (
+                    <Button size="sm" variant="outline" className="h-8 text-xs gap-1" onClick={() => {
+                      const headers = viewMode !== "self" ? ['Employee', 'Code', 'Type', 'Start Date', 'End Date', 'Days', 'Reason', 'Status', 'Applied On'] : ['Type', 'Start Date', 'End Date', 'Days', 'Reason', 'Status', 'Applied On'];
+                      const rows = viewLeaves.map(l => {
+                        const emp = employees?.find(e => e.id === l.employeeId);
+                        const base = [l.leaveType || '', l.startDate || '', l.endDate || '', String(l.days || '1'), l.reason || '', l.status || '', l.createdAt ? format(new Date(l.createdAt), 'dd MMM yyyy') : ''];
+                        return viewMode !== "self" ? [`${emp?.firstName || ''} ${emp?.lastName || ''}`.trim(), emp?.employeeCode || '', ...base] : base;
+                      });
+                      const csv = [headers, ...rows].map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
+                      const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'leave_history.csv'; a.click();
+                    }}><Download className="w-3 h-3" /> Export CSV</Button>
+                  )}
+                </div>
               </CardHeader>
               <CardContent>
                 {viewMode === "specific" && !selectedMemberId ? (
@@ -910,7 +987,7 @@ export default function Leaves() {
                     <p>No leave history found</p>
                   </div>
                 ) : (
-                  <div className="overflow-x-auto">
+                  <div className="overflow-x-auto max-h-96 overflow-y-auto">
                     <table className="w-full" data-testid="table-leaves">
                       <thead>
                         <tr className="border-b text-left text-sm text-slate-500">
@@ -951,7 +1028,45 @@ export default function Leaves() {
                                 {format(start, 'dd MMM')} - {format(end, 'dd MMM yyyy')}
                               </td>
                               <td className="py-3 font-medium">{leave.days || '1'}</td>
-                              <td className="py-3 text-sm text-slate-600 max-w-[200px] truncate">{leave.reason || '-'}</td>
+                              <td className="py-3 text-sm text-slate-600 max-w-[200px]">
+                                <span className="block whitespace-normal break-words line-clamp-4">{leave.reason || '-'}</span>
+                                {((leave as any).hasMedicalCertificateFile || leave.medicalCertificateUrl) && (
+                                  <a
+                                    href={(leave as any).hasMedicalCertificateFile ? `/api/leaves/${leave.id}/medical-certificate` : (leave.medicalCertificateUrl || '#')}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 text-xs text-blue-600 hover:underline mt-1"
+                                    data-testid={`link-certificate-history-${leave.id}`}
+                                  >
+                                    <FileText className="w-3 h-3" />
+                                    View certificate
+                                  </a>
+                                )}
+                                {leave.leaveType === 'sick' &&
+                                  !(leave as any).hasMedicalCertificateFile &&
+                                  (leave.employeeId === currentEmployee?.id || isAdmin) &&
+                                  leave.status !== 'rejected' && leave.status !== 'cancelled' && (
+                                  <label
+                                    className="inline-flex items-center gap-1 text-xs text-blue-600 hover:underline mt-1 cursor-pointer"
+                                    data-testid={`label-upload-certificate-${leave.id}`}
+                                  >
+                                    <Plus className="w-3 h-3" />
+                                    {uploadCertMutation.isPending ? 'Uploading...' : 'Attach certificate'}
+                                    <input
+                                      type="file"
+                                      accept=".pdf,.jpg,.jpeg,.png,.webp"
+                                      className="hidden"
+                                      disabled={uploadCertMutation.isPending}
+                                      onChange={(e) => {
+                                        const file = e.target.files?.[0];
+                                        if (file) uploadCertMutation.mutate({ leaveId: leave.id, file });
+                                        e.target.value = '';
+                                      }}
+                                      data-testid={`input-upload-certificate-${leave.id}`}
+                                    />
+                                  </label>
+                                )}
+                              </td>
                               <td className="py-3">{getLeaveStatusBadge(leave.status)}</td>
                               <td className="py-3 text-xs text-slate-500">
                                 {leave.createdAt ? format(new Date(leave.createdAt), 'dd MMM yyyy') : '-'}
@@ -975,7 +1090,7 @@ export default function Leaves() {
                                       Cancel
                                     </Button>
                                   )}
-                                  {leave.status === 'approved' && hasReportees && (
+                                  {leave.status === 'approved' && hasReportees && leave.employeeId !== currentEmployee?.id && (
                                     <Button
                                       size="sm"
                                       variant="outline"
@@ -992,7 +1107,7 @@ export default function Leaves() {
                                       Cancel
                                     </Button>
                                   )}
-                                  {leave.status === 'approved' && !hasReportees && (
+                                  {leave.status === 'approved' && leave.employeeId === currentEmployee?.id && (
                                     <span className="text-xs text-muted-foreground italic">Contact HR/Manager to withdraw</span>
                                   )}
                                 </td>
@@ -1063,8 +1178,20 @@ export default function Leaves() {
                                 {format(start, 'dd MMM')} - {format(end, 'dd MMM yyyy')}
                               </td>
                               <td className="py-3 font-medium">{leave.days || '1'}</td>
-                              <td className="py-3 text-sm text-slate-600 max-w-[200px] truncate italic">
-                                {leave.reason || '-'}
+                              <td className="py-3 text-sm text-slate-600 max-w-[200px]">
+                                <span className="block whitespace-normal break-words italic line-clamp-4">{leave.reason || '-'}</span>
+                                {((leave as any).hasMedicalCertificateFile || leave.medicalCertificateUrl) && (
+                                  <a
+                                    href={(leave as any).hasMedicalCertificateFile ? `/api/leaves/${leave.id}/medical-certificate` : (leave.medicalCertificateUrl || '#')}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 text-xs text-blue-600 hover:underline mt-1"
+                                    data-testid={`link-certificate-${leave.id}`}
+                                  >
+                                    <FileText className="w-3 h-3" />
+                                    View certificate
+                                  </a>
+                                )}
                               </td>
                               <td className="py-3">
                                 {rejectingId === leave.id ? (
@@ -1163,7 +1290,7 @@ export default function Leaves() {
                               <td className="p-2 capitalize">{r.workType}</td>
                               <td className="p-2">{r.hours}h</td>
                               <td className="p-2">{r.daysEarned}</td>
-                              <td className="p-2 text-muted-foreground max-w-[200px] truncate">{r.reason || '-'}</td>
+                              <td className="p-2 text-muted-foreground max-w-[200px] whitespace-normal break-words">{r.reason || '-'}</td>
                               <td className="p-2">
                                 <div className="flex gap-1">
                                   <Button size="sm" variant="outline" className="text-green-600 border-green-300 hover:bg-green-50 h-7 px-2"
@@ -1239,7 +1366,21 @@ export default function Leaves() {
                                 {format(start, 'dd MMM')} - {format(end, 'dd MMM yyyy')}
                               </td>
                               <td className="py-3 font-medium">{leave.days || '1'}</td>
-                              <td className="py-3 text-sm text-slate-600 max-w-[200px] truncate">{leave.reason || '-'}</td>
+                              <td className="py-3 text-sm text-slate-600 max-w-[200px]">
+                                <span className="block whitespace-normal break-words line-clamp-4">{leave.reason || '-'}</span>
+                                {((leave as any).hasMedicalCertificateFile || leave.medicalCertificateUrl) && (
+                                  <a
+                                    href={(leave as any).hasMedicalCertificateFile ? `/api/leaves/${leave.id}/medical-certificate` : (leave.medicalCertificateUrl || '#')}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 text-xs text-blue-600 hover:underline mt-1"
+                                    data-testid={`link-certificate-team-${leave.id}`}
+                                  >
+                                    <FileText className="w-3 h-3" />
+                                    View certificate
+                                  </a>
+                                )}
+                              </td>
                               <td className="py-3">{getLeaveStatusBadge(leave.status)}</td>
                               <td className="py-3 text-xs text-slate-500">
                                 {leave.createdAt ? format(new Date(leave.createdAt), 'dd MMM yyyy') : '-'}
@@ -1259,8 +1400,16 @@ export default function Leaves() {
 
         <TabsContent value="compoff">
           <div className="space-y-4">
-            {viewMode === "self" && (
-              <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+            {viewMode === "self" && !isAdmin && (
+              <div className="grid grid-cols-1 md:grid-cols-5 gap-4">
+                <Card data-testid="card-compoff-pending">
+                  <CardContent className="p-4 text-center">
+                    <p className="text-2xl font-bold text-yellow-600">
+                      {(myCompOffRequests || []).filter((r: any) => r.status === 'pending').length}
+                    </p>
+                    <p className="text-xs text-muted-foreground">Pending Approval</p>
+                  </CardContent>
+                </Card>
                 <Card data-testid="card-compoff-available">
                   <CardContent className="p-4 text-center">
                     <p className="text-2xl font-bold text-green-600">{compOffBalance?.available || 0}</p>
@@ -1324,11 +1473,11 @@ export default function Leaves() {
                               <SelectItem value="6">6 Hours (Half Day)</SelectItem>
                               <SelectItem value="7">7 Hours (Half Day)</SelectItem>
                               <SelectItem value="8">8 Hours (Half Day)</SelectItem>
-							  <SelectItem value="8.5">8.5 Hours (Full Day)</SelectItem>
+                              <SelectItem value="8.5">8.5 Hours (Full Day)</SelectItem>
                               <SelectItem value="9">9+ Hours (Full Day)</SelectItem>
                             </SelectContent>
                           </Select>
-                          <p className="text-xs text-muted-foreground mt-1">4.5-5.5 hours = 0.5 day, 6+ hours = 1 full day</p>
+                          <p className="text-xs text-muted-foreground mt-1">4.5–8 hours = 0.5 day, 8.5+ hours = 1 full day</p>
                         </div>
                         <div>
                           <label className="text-sm font-medium">Reason</label>
@@ -1388,7 +1537,7 @@ export default function Leaves() {
                                 {isExpired && <Badge className="ml-1 bg-red-100 text-red-700 text-[10px]">Expired</Badge>}
                               </td>
                               <td className="p-2">{getLeaveStatusBadge(r.status)}</td>
-                              <td className="p-2 text-muted-foreground max-w-[200px] truncate">{r.reason || '-'}</td>
+                              <td className="p-2 text-muted-foreground max-w-[200px] whitespace-normal break-words">{r.reason || '-'}</td>
                               <td className="p-2">
                                 <div className="flex gap-1 flex-wrap">
                                   {r.status === "pending" && r.employeeId !== currentEmployee?.id && (isAdmin || employees?.find(e => e.id === r.employeeId)?.reportingManagerId === currentEmployee?.employeeCode) && (
@@ -1396,22 +1545,25 @@ export default function Leaves() {
                                       <Button size="sm" variant="outline"
                                         className="text-green-600 border-green-300 hover:bg-green-50 h-7 px-2"
                                         onClick={() => approveCompOffMutation.mutate(r.id)}
-                                        disabled={approveCompOffMutation.isPending}>
+                                        disabled={approveCompOffMutation.isPending}
+                                        data-testid={`button-approve-compoff-${r.id}`}>
                                         <CheckCircle className="w-3 h-3 mr-1" /> Approve
                                       </Button>
                                       <Button size="sm" variant="outline"
                                         className="text-red-600 border-red-300 hover:bg-red-50 h-7 px-2"
                                         onClick={() => rejectCompOffMutation.mutate({ id: r.id })}
-                                        disabled={rejectCompOffMutation.isPending}>
+                                        disabled={rejectCompOffMutation.isPending}
+                                        data-testid={`button-reject-compoff-${r.id}`}>
                                         <XCircle className="w-3 h-3 mr-1" /> Reject
                                       </Button>
                                     </>
                                   )}
-                                  {r.status === "pending" && r.employeeId === currentEmployee?.id && (
+                                  {r.status === "pending" && !isAdmin && r.employeeId === currentEmployee?.id && (
                                     <Button size="sm" variant="outline"
                                       className="text-red-600 border-red-300 hover:bg-red-50 h-7 px-2"
                                       onClick={() => { if (confirm("Cancel this comp-off request?")) cancelCompOffMutation.mutate(r.id); }}
-                                      disabled={cancelCompOffMutation.isPending}>
+                                      disabled={cancelCompOffMutation.isPending}
+                                      data-testid={`button-cancel-compoff-${r.id}`}>
                                       <XCircle className="w-3 h-3 mr-1" /> Cancel
                                     </Button>
                                   )}
@@ -1576,6 +1728,29 @@ export default function Leaves() {
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <Card className="border-2 border-purple-200">
+                      <CardHeader className="pb-2">
+                        <CardTitle className="text-base">Recalculate Leave Balances</CardTitle>
+                        <p className="text-xs text-muted-foreground">Repairs incorrect balances: caps Accrued at the policy entitlement for the year so far, rebuilds Used from approved leaves, and sets Balance = Opening + Accrued − Used.</p>
+                      </CardHeader>
+                      <CardContent className="space-y-3">
+                        <Button
+                          data-testid="btn-recalc-balances"
+                          className="w-full"
+                          onClick={async () => {
+                            if (!confirm(`This will recalculate all leave balances for ${new Date().getFullYear()} from policy rules and approved leave records.\n\nProceed?`)) return;
+                            try {
+                              const res = await apiRequest('POST', '/api/admin/leave-balance-recalculate', {});
+                              const data = await res.json();
+                              alert(`${data.message}\n\nCorrected: ${data.fixed} balance rows`);
+                              queryClient.invalidateQueries({ predicate: (query) => (query.queryKey[0] as string)?.includes('leave-balance') });
+                            } catch (err: any) { alert('Error: ' + (err.message || err)); }
+                          }}
+                        >
+                          Recalculate Balances
+                        </Button>
+                      </CardContent>
+                    </Card>
                     <Card className="border-2 border-red-200">
                       <CardHeader className="pb-2">
                         <CardTitle className="text-base">Auto-LWP Processing</CardTitle>
@@ -1684,10 +1859,14 @@ function LeaveBulkUploadTab() {
   const [fileName, setFileName] = useState("");
   const [results, setResults] = useState<any[] | null>(null);
   const [loading, setLoading] = useState(false);
+
   const { data: leaveTypes } = useQuery<any[]>({ queryKey: ["/api/leave-types"] });
 
+  const TEMPLATE_HEADERS = "employee_code,leave_type_code,start_date,end_date,days,reason,status";
+  const TEMPLATE_EXAMPLE = "EMP001,CL,2026-06-01,2026-06-01,1,Annual leave,approved\nEMP002,SL,2026-06-03,2026-06-04,2,Sick leave,approved";
+
   function downloadTemplate() {
-    const csv = "employee_code,leave_type_code,start_date,end_date,days,reason,status\nEMP001,CL,2026-06-01,2026-06-01,1,Annual leave,approved\nEMP002,SL,2026-06-03,2026-06-04,2,Sick leave,approved";
+    const csv = TEMPLATE_HEADERS + "\n" + TEMPLATE_EXAMPLE;
     const blob = new Blob([csv], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -1703,16 +1882,25 @@ function LeaveBulkUploadTab() {
       const vals = line.split(",").map(v => v.trim());
       const obj: any = {};
       headers.forEach((h, i) => { obj[h] = vals[i] || ""; });
-      return { employeeCode: obj.employee_code, leaveTypeCode: obj.leave_type_code, startDate: obj.start_date, endDate: obj.end_date || obj.start_date, days: obj.days || "1", reason: obj.reason || "", status: obj.status || "approved" };
+      return {
+        employeeCode: obj.employee_code,
+        leaveTypeCode: obj.leave_type_code,
+        startDate: obj.start_date,
+        endDate: obj.end_date || obj.start_date,
+        days: obj.days || "1",
+        reason: obj.reason || "",
+        status: obj.status || "approved",
+      };
     }).filter(r => r.employeeCode && r.startDate && r.leaveTypeCode);
   }
 
-  function handleFile(e: any) {
+  function handleFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    setFileName(file.name); setResults(null);
+    setFileName(file.name);
+    setResults(null);
     const reader = new FileReader();
-    reader.onload = (ev: any) => { setRows(parseCSV(ev.target?.result as string)); };
+    reader.onload = ev => { setRows(parseCSV(ev.target?.result as string)); };
     reader.readAsText(file);
   }
 
@@ -1726,7 +1914,9 @@ function LeaveBulkUploadTab() {
       toast({ title: `Done: ${data.success} succeeded, ${data.errors} failed` });
     } catch (e: any) {
       toast({ title: "Upload failed", description: e.message, variant: "destructive" });
-    } finally { setLoading(false); }
+    } finally {
+      setLoading(false);
+    }
   }
 
   return (
@@ -1734,7 +1924,7 @@ function LeaveBulkUploadTab() {
       <Card>
         <CardHeader>
           <CardTitle className="text-base">Leave Bulk Upload</CardTitle>
-          <p className="text-xs text-muted-foreground">Upload a CSV to create leave records for multiple employees. Status defaults to "approved" if not set.</p>
+          <p className="text-xs text-muted-foreground">Upload a CSV to create leave records for multiple employees at once. Status defaults to "approved" if not specified.</p>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="flex items-center gap-3">
@@ -1742,23 +1932,34 @@ function LeaveBulkUploadTab() {
             <span className="text-xs text-muted-foreground">Columns: employee_code, leave_type_code, start_date, end_date, days, reason, status</span>
           </div>
           {leaveTypes && leaveTypes.length > 0 && (
-            <div className="text-xs text-muted-foreground"><strong>Leave type codes:</strong> {leaveTypes.map((lt: any) => lt.code).join(" · ")}</div>
+            <div className="text-xs text-muted-foreground">
+              <strong>Available leave type codes:</strong> {leaveTypes.map((lt: any) => lt.code).join(" · ")}
+            </div>
           )}
-          <div className="text-xs text-muted-foreground"><strong>Status values:</strong> pending · approved</div>
+          <div className="text-xs text-muted-foreground">
+            <strong>Status values:</strong> pending · approved
+          </div>
           <div className="flex items-center gap-3">
             <label className="cursor-pointer">
               <input type="file" accept=".csv" className="hidden" onChange={handleFile} />
-              <span className="inline-flex items-center gap-2 px-3 py-2 rounded border border-input bg-background text-sm hover:bg-accent cursor-pointer">Choose CSV File</span>
+              <span className="inline-flex items-center gap-2 px-3 py-2 rounded border border-input bg-background text-sm hover:bg-accent cursor-pointer">
+                Choose CSV File
+              </span>
             </label>
             {fileName && <span className="text-sm text-muted-foreground">{fileName} — {rows.length} row(s)</span>}
           </div>
+
           {rows.length > 0 && !results && (
             <div className="space-y-3">
               <p className="text-sm font-medium">Preview ({rows.length} rows)</p>
               <div className="overflow-x-auto rounded border">
                 <table className="w-full text-sm">
                   <thead className="bg-muted/50">
-                    <tr>{["Emp Code","Leave Type","Start","End","Days","Reason","Status"].map(h => <th key={h} className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">{h}</th>)}</tr>
+                    <tr>
+                      {["Employee Code","Leave Type","Start Date","End Date","Days","Reason","Status"].map(h => (
+                        <th key={h} className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">{h}</th>
+                      ))}
+                    </tr>
                   </thead>
                   <tbody>
                     {rows.slice(0, 20).map((r, i) => (
@@ -1768,17 +1969,22 @@ function LeaveBulkUploadTab() {
                         <td className="px-3 py-2">{r.startDate}</td>
                         <td className="px-3 py-2">{r.endDate}</td>
                         <td className="px-3 py-2">{r.days}</td>
-                        <td className="px-3 py-2 max-w-[120px] truncate">{r.reason || '-'}</td>
-                        <td className="px-3 py-2"><span className={`px-2 py-0.5 rounded text-xs font-medium ${r.status === 'approved' ? 'bg-green-100 text-green-700' : 'bg-yellow-100 text-yellow-700'}`}>{r.status}</span></td>
+                        <td className="px-3 py-2 max-w-[160px] whitespace-normal break-words">{r.reason || '-'}</td>
+                        <td className="px-3 py-2">
+                          <span className={`px-2 py-0.5 rounded text-xs font-medium ${r.status === 'approved' ? 'bg-green-100 text-green-700' : 'bg-yellow-100 text-yellow-700'}`}>{r.status}</span>
+                        </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
               {rows.length > 20 && <p className="text-xs text-muted-foreground">Showing first 20 of {rows.length} rows</p>}
-              <Button onClick={handleSubmit} disabled={loading}>{loading ? "Uploading..." : `Upload ${rows.length} Records`}</Button>
+              <Button onClick={handleSubmit} disabled={loading}>
+                {loading ? "Uploading..." : `Upload ${rows.length} Records`}
+              </Button>
             </div>
           )}
+
           {results && (
             <div className="space-y-3">
               <div className="flex items-center gap-3">
@@ -1789,13 +1995,20 @@ function LeaveBulkUploadTab() {
               {results.some(r => !r.success) && (
                 <div className="overflow-x-auto rounded border">
                   <table className="w-full text-sm">
-                    <thead className="bg-muted/50"><tr>{["Emp Code","Leave Type","Start","Error"].map(h => <th key={h} className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">{h}</th>)}</tr></thead>
+                    <thead className="bg-muted/50">
+                      <tr>
+                        {["Employee Code","Leave Type","Start Date","Action","Error"].map(h => (
+                          <th key={h} className="px-3 py-2 text-left text-xs font-medium text-muted-foreground">{h}</th>
+                        ))}
+                      </tr>
+                    </thead>
                     <tbody>
                       {results.filter(r => !r.success).map((r, i) => (
                         <tr key={i} className="border-t">
                           <td className="px-3 py-2">{r.employeeCode}</td>
                           <td className="px-3 py-2">{r.leaveTypeCode}</td>
                           <td className="px-3 py-2">{r.startDate}</td>
+                          <td className="px-3 py-2"><span className="px-2 py-0.5 rounded text-xs bg-red-100 text-red-700">Failed</span></td>
                           <td className="px-3 py-2 text-red-600">{r.error}</td>
                         </tr>
                       ))}

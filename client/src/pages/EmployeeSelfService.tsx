@@ -94,9 +94,8 @@ function EmployeeSelfServiceClassic() {
   });
 
   const currentEmployee = employees?.find(e => e.email?.toLowerCase() === user?.email?.toLowerCase());
-  //const canCheckInOut = !!currentEmployee && (/(gurgaon|gurugram)/i.test(currentEmployee.location || '') || !!(currentEmployee as any).deputationCheckInAllowed);
-  const canCheckInOut = !!currentEmployee && (/(gurgaon|gurugram)/i.test(currentEmployee.location || '') || !!(currentEmployee as any).remoteLoginAuthorized);
   const currentEntity = currentEmployee?.entityId ? entities.find(e => e.id === currentEmployee.entityId) : null;
+  const canCheckInOut = !!currentEmployee && !!(currentEmployee as any).remoteLoginAuthorized;
 
   const { data: attendanceLogs } = useQuery<any[]>({
     queryKey: ["/api/attendance"],
@@ -611,18 +610,24 @@ function EmployeeSelfServiceClassic() {
           const lt = leaveTypes.find(t => t.id === b.leaveTypeId);
           const name = lt?.name || "Leave";
           const code = (lt?.code || "").toLowerCase();
-          const total = Number(b.opening || 0) + Number(b.accrued || 0);
+          const arrears = Number((b as any).arrears || 0);
+          const base = Number(b.opening || 0) + Number(b.accrued || 0);
+          const hasData = base > 0 || arrears !== 0;
+          const total = hasData ? (base + arrears) : (lt?.annualAllowance || 12);
           const used = Number(b.used || 0);
           return {
             type: name,
             used,
-            total: total || lt?.annualAllowance || 12,
+            total,
             color: leaveColorMap[code] || "bg-gray-500",
           };
         });
     }
     if (leaveTypes && leaveTypes.length > 0) {
-      return leaveTypes.map(lt => {
+      const empEntityText = ((currentEmployee as any)?.entity || '').toString().toLowerCase();
+      const empEntityLinked = (entities?.find(en => en.id === (currentEmployee as any)?.entityId)?.name || '').toLowerCase();
+      const isConsultEnt = empEntityText.includes('consult') || empEntityLinked.includes('consult');
+      return leaveTypes.filter(lt => (lt.code || '').toUpperCase() !== 'GL' || isConsultEnt).map(lt => {
         const code = (lt.code || "").toLowerCase();
         const used = myApprovedLeaves
           .filter(l => l.leaveType?.toLowerCase() === code || l.leaveTypeId === lt.id)
@@ -959,7 +964,7 @@ function EmployeeSelfServiceClassic() {
               >
                 <List className="w-3.5 h-3.5" /> Classic
               </button>
-			  
+                          
              
             </div>
           )}

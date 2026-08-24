@@ -1,5 +1,6 @@
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useEntity } from "@/lib/entityContext";
+import { useCurrentEmployee } from "@/hooks/use-employees";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -52,7 +53,8 @@ export default function Expenses() {
     },
   });
 
-  const currentEmployee = employees?.find(e => e.email === user?.email);
+  const { data: selfEmployee } = useCurrentEmployee();
+  const currentEmployee = selfEmployee ?? employees?.find(e => e.email?.toLowerCase() === user?.email?.toLowerCase());
   const userRoles = (currentEmployee?.accessRole || 'employee').split(',').map(r => r.trim());
   const isAdmin = userRoles.includes('admin') || userRoles.includes('hr') || userRoles.includes('payroll_team');
 

@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { useEmployees, useCreateEmployee, useDepartments } from "@/hooks/use-employees";
+import { useAllEmployees, useCreateEmployee, useDepartments } from "@/hooks/use-employees";
 import { useQuery } from "@tanstack/react-query";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -23,7 +23,7 @@ type FormValues = z.infer<typeof formSchema>;
 
 export default function AddEmployee() {
   const { entities } = useEntity();
-  const { data: employees } = useEmployees();
+  const { data: employees } = useAllEmployees();
   const { data: departments } = useDepartments();
   const { data: salaryStructures } = useQuery<{ id: number; name: string; basicPercent: string; hraPercent: string; conveyancePercent: string; daPercent: string; communicationPercent: string; medicalPercent: string }[]>({
     queryKey: ["/api/salary-structures"],
@@ -62,7 +62,7 @@ export default function AddEmployee() {
       lastName: "",
       email: "",
       designation: "",
-	  probationEndDate: "",
+          probationEndDate: "",
       status: "active",
       joinDate: new Date().toISOString().split('T')[0],
       employmentStatus: "probation",
@@ -91,7 +91,7 @@ export default function AddEmployee() {
      
   const validateEmployeeCode = (code: string) => {
     if (!code) return true;
-    return !allEmployees.some(e => e.employeeCode === code);
+    return !allEmployees.some(e => (e.employeeCode || '').toLowerCase() === code.toLowerCase());
   };
 
   const onSubmit = (data: FormValues) => {
@@ -439,26 +439,26 @@ export default function AddEmployee() {
                   <div className="space-y-2">
                     <label className="text-sm font-medium">Employment Status</label>
                     <Select
-						  value={form.watch("employmentStatus")}
-						  onValueChange={(val) => {
-							form.setValue("employmentStatus", val, {
-							  shouldValidate: true,
-							  shouldDirty: true,
-							});
-						  }}
-						>
-						  <SelectTrigger data-testid="select-employmentStatus">
-							<SelectValue placeholder="Select" />
-						  </SelectTrigger>
+                                                  value={form.watch("employmentStatus")}
+                                                  onValueChange={(val) => {
+                                                        form.setValue("employmentStatus", val, {
+                                                          shouldValidate: true,
+                                                          shouldDirty: true,
+                                                        });
+                                                  }}
+                                                >
+                                                  <SelectTrigger data-testid="select-employmentStatus">
+                                                        <SelectValue placeholder="Select" />
+                                                  </SelectTrigger>
 
-						  <SelectContent>
-							<SelectItem value="probation">Probation</SelectItem>
-							<SelectItem value="confirmed">Confirmed</SelectItem>
-							<SelectItem value="probation_extension">
-							  Probation Extension
-							</SelectItem>
-						  </SelectContent>
-						</Select>
+                                                  <SelectContent>
+                                                        <SelectItem value="probation">Probation</SelectItem>
+                                                        <SelectItem value="confirmed">Confirmed</SelectItem>
+                                                        <SelectItem value="probation_extension">
+                                                          Probation Extension
+                                                        </SelectItem>
+                                                  </SelectContent>
+                                                </Select>
                   </div>
                 </div>
 

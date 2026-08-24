@@ -47,7 +47,7 @@ import {
   salaryAdjustments, type SalaryAdjustment, type InsertSalaryAdjustment,
   hrActionLog, type HrActionLog, type InsertHrActionLog
 } from "@shared/schema";
-import { eq, desc, and, sql, gte, lte, inArray } from "drizzle-orm";
+import { eq, desc, and, sql, gte, lte, inArray, isNotNull, isNull, getTableColumns } from "drizzle-orm";
 
 export interface IStorage {
   // Entities
@@ -82,6 +82,7 @@ export interface IStorage {
   getAttendanceByDateRange(startDate: string, endDate: string, employeeId?: number): Promise<Attendance[]>;
   getAttendanceById(id: number): Promise<Attendance | undefined>;
   getAttendanceByStatus(regularizationStatus: string): Promise<Attendance[]>;
+  getAttendanceWithRegularization(employeeId?: number): Promise<Attendance[]>;
   createAttendance(att: InsertAttendance): Promise<Attendance>;
   updateAttendance(id: number, updates: Partial<InsertAttendance>): Promise<Attendance>;
   getAttendanceByDate(employeeId: number, date: string): Promise<Attendance | undefined>;
@@ -102,6 +103,7 @@ export interface IStorage {
   getLeaveRequests(employeeId?: number, status?: string): Promise<LeaveRequest[]>;
   getLeaveRequestById(id: number): Promise<LeaveRequest | undefined>;
   createLeaveRequest(req: InsertLeaveRequest): Promise<LeaveRequest>;
+  attachMedicalCertificate(id: number, file: { fileName: string; mimeType: string; fileData: string }): Promise<boolean>;
   updateLeaveStatus(id: number, status: string, remarks?: string): Promise<LeaveRequest>;
   getPendingLeaveCount(): Promise<number>;
   getOnLeaveToday(): Promise<number>;
@@ -436,6 +438,12 @@ export class DatabaseStorage implements IStorage {
     return await db.select().from(attendance).where(eq(attendance.regularizationStatus, regularizationStatus)).orderBy(desc(attendance.date));
   }
 
+  async getAttendanceWithRegularization(employeeId?: number): Promise<Attendance[]> {
+    const conditions = [isNotNull(attendance.regularizationStatus)];
+    if (employeeId) conditions.push(eq(attendance.employeeId, employeeId));
+    return await db.select().from(attendance).where(and(...conditions)).orderBy(desc(attendance.date));
+  }
+
   async getPresentCount(date: string): Promise<number> {
     const result = await db.select({ count: sql<number>`count(*)` }).from(attendance).where(and(eq(attendance.date, date), eq(attendance.status, 'present')));
     return Number(result[0]?.count || 0);
@@ -474,17 +482,30 @@ export class DatabaseStorage implements IStorage {
   }
 
   // Leaves
+  // NOTE: list queries intentionally EXCLUDE the medical certificate blob
+  // (medicalCertificateFileData) to avoid loading large base64 payloads.
+  // A `hasMedicalCertificateFile` flag is projected instead. Use
+  // getLeaveRequestById() when the blob itself is needed.
+  private leaveListColumns() {
+    const { medicalCertificateFileData, ...rest } = getTableColumns(leaveRequests);
+    return {
+      ...rest,
+      hasMedicalCertificateFile: sql<boolean>`(${leaveRequests.medicalCertificateFileData} IS NOT NULL)`,
+    };
+  }
+
   async getLeaveRequests(employeeId?: number, status?: string): Promise<LeaveRequest[]> {
+    const cols = this.leaveListColumns();
     if (employeeId && status) {
-      return await db.select().from(leaveRequests).where(and(eq(leaveRequests.employeeId, employeeId), eq(leaveRequests.status, status)));
+      return await db.select(cols).from(leaveRequests).where(and(eq(leaveRequests.employeeId, employeeId), eq(leaveRequests.status, status))) as any;
     }
     if (employeeId) {
-      return await db.select().from(leaveRequests).where(eq(leaveRequests.employeeId, employeeId));
+      return await db.select(cols).from(leaveRequests).where(eq(leaveRequests.employeeId, employeeId)) as any;
     }
     if (status) {
-      return await db.select().from(leaveRequests).where(eq(leaveRequests.status, status));
+      return await db.select(cols).from(leaveRequests).where(eq(leaveRequests.status, status)) as any;
     }
-    return await db.select().from(leaveRequests).orderBy(desc(leaveRequests.createdAt));
+    return await db.select(cols).from(leaveRequests).orderBy(desc(leaveRequests.createdAt)) as any;
   }
 
   async getLeaveRequestById(id: number): Promise<LeaveRequest | undefined> {
@@ -495,6 +516,17 @@ export class DatabaseStorage implements IStorage {
   async createLeaveRequest(req: InsertLeaveRequest): Promise<LeaveRequest> {
     const [res] = await db.insert(leaveRequests).values(req).returning();
     return res;
+  }
+
+  async attachMedicalCertificate(id: number, file: { fileName: string; mimeType: string; fileData: string }): Promise<boolean> {
+    // Guarded update: only attaches when no file is stored yet, so a
+    // concurrent second upload can never overwrite the first (one-time attach).
+    const rows = await db.update(leaveRequests).set({
+      medicalCertificateFileName: file.fileName,
+      medicalCertificateMimeType: file.mimeType,
+      medicalCertificateFileData: file.fileData,
+    }).where(and(eq(leaveRequests.id, id), isNull(leaveRequests.medicalCertificateFileData))).returning({ id: leaveRequests.id });
+    return rows.length > 0;
   }
 
   async updateLeaveStatus(id: number, status: string, remarks?: string): Promise<LeaveRequest> {

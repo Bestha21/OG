@@ -147,7 +147,6 @@ export default function Departments() {
     return sortByDesignation(list);
   };
 
-
   const colors = [
     "from-blue-500 to-blue-600",
     "from-purple-500 to-purple-600",

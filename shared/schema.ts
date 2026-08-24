@@ -1,4 +1,4 @@
-import { pgTable, text, serial, integer, boolean, timestamp, date, decimal } from "drizzle-orm/pg-core";
+import { pgTable, text, serial, integer, boolean, timestamp, date, decimal, doublePrecision } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 import { relations } from "drizzle-orm";
@@ -113,6 +113,7 @@ export const employees = pgTable("employees", {
   actualJoinDate: date("actual_join_date"),
   confirmationDate: date("confirmation_date"),
   probationEndDate: date("probation_end_date"),
+  probationReminderSentFor: date("probation_reminder_sent_for"),
   status: text("status").default("active"),
   bgvStatus: text("bgv_status"),
   highestQualification: text("highest_qualification"),
@@ -176,6 +177,7 @@ export const employees = pgTable("employees", {
   shiftEffectiveDate: text("shift_effective_date"),
   locationPermission: text("location_permission").default("office"), // office, remote, hybrid
   remoteLoginAuthorized: boolean("remote_login_authorized").default(false),
+  deputationCheckInAllowed: boolean("deputation_checkin_allowed").default(false),
   biometricDeviceId: text("biometric_device_id"),
   attendanceExempt: boolean("attendance_exempt").default(false),
   compOffEligible: boolean("comp_off_eligible").default(false),
@@ -220,6 +222,7 @@ export const attendance = pgTable("attendance", {
   checkOutLongitude: text("check_out_longitude"),
   regularizationStatus: text("regularization_status"), // pending, approved, rejected
   regularizationReason: text("regularization_reason"),
+  regularizationActionBy: text("regularization_action_by"), // employeeCode of approver/rejector
 });
 
 export const shifts = pgTable("shifts", {
@@ -236,7 +239,7 @@ export const leaveTypes = pgTable("leave_types", {
   id: serial("id").primaryKey(),
   name: text("name").notNull(),
   code: text("code").notNull().unique(),
-  annualAllowance: integer("annual_allowance").default(12),
+  annualAllowance: doublePrecision("annual_allowance").default(12),
   carryForward: boolean("carry_forward").default(false),
   maxCarryForward: integer("max_carry_forward").default(0),
   isPaid: boolean("is_paid").default(true),
@@ -252,6 +255,7 @@ export const leaveBalances = pgTable("leave_balances", {
   accrued: decimal("accrued").default("0"),
   used: decimal("used").default("0"),
   balance: decimal("balance").default("0"),
+  arrears: decimal("arrears").default("0"),
 });
 
 export const leaveRequests = pgTable("leave_requests", {
@@ -265,6 +269,9 @@ export const leaveRequests = pgTable("leave_requests", {
   halfDayPeriod: text("half_day_period"),
   reason: text("reason"),
   medicalCertificateUrl: text("medical_certificate_url"),
+  medicalCertificateFileName: text("medical_certificate_file_name"),
+  medicalCertificateMimeType: text("medical_certificate_mime_type"),
+  medicalCertificateFileData: text("medical_certificate_file_data"),
   status: text("status").default("pending"),
   approvedBy: text("approved_by"),
   approvedAt: timestamp("approved_at"),

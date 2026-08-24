@@ -1,5 +1,6 @@
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useEntity } from "@/lib/entityContext";
+import { useCurrentEmployee } from "@/hooks/use-employees";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -47,7 +48,8 @@ export default function Holidays() {
     },
   });
 
-  const currentEmployee = employees?.find(e => e.email?.toLowerCase() === user?.email?.toLowerCase());
+  const { data: selfEmployee } = useCurrentEmployee();
+  const currentEmployee = selfEmployee ?? employees?.find(e => e.email?.toLowerCase() === user?.email?.toLowerCase());
   const isAdmin = (currentEmployee?.accessRole || "employee").split(",").map(r => r.trim()).includes("admin");
 
   const form = useForm<HolidayFormData>({

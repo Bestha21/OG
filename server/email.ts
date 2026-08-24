@@ -2,25 +2,48 @@ import nodemailer from "nodemailer";
 import PDFDocument from "pdfkit";
 
 function getTransporter() {
-  const host = process.env.SMTP_HOST;
-  const port = parseInt(process.env.SMTP_PORT || "587");
   const user = process.env.SMTP_USER;
   const pass = process.env.SMTP_PASS;
 
-  if (!host || !user || !pass) {
-    throw new Error("SMTP configuration missing. Set SMTP_HOST, SMTP_USER, SMTP_PASS environment variables.");
+  if (!user || !pass) {
+    throw new Error("SMTP configuration missing. Set SMTP_USER and SMTP_PASS (Google Workspace App Password) environment variables.");
   }
 
   return nodemailer.createTransport({
-    host,
-    port,
-    secure: port === 465,
-    auth: { user, pass },
+    host: "smtp.gmail.com",
+    port: 587,
+    secure: false,
+    requireTLS: true,
+    auth: {
+      user,
+      pass,
+    },
+    tls: {
+      rejectUnauthorized: true,
+      minVersion: "TLSv1.2",
+    },
   });
 }
 
 function getFromEmail() {
   return process.env.SMTP_FROM || process.env.SMTP_USER || "noreply@fcteneregy.com";
+}
+
+function getAppBaseUrl(): string {
+  const raw =
+    process.env.PRODUCTION_URL ||
+    process.env.APP_URL ||
+    (process.env.REPLIT_DOMAINS ? `https://${process.env.REPLIT_DOMAINS.split(",")[0]}` : "https://hrms.kadenc.com");
+  return raw.replace(/\/+$/, "");
+}
+
+function actionButton(path: string, label: string, color: string = "#2563eb"): string {
+  const url = `${getAppBaseUrl()}${path.startsWith("/") ? path : "/" + path}`;
+  return `
+    <center>
+      <a href="${url}" style="display:inline-block;background:${color};color:#ffffff;padding:12px 28px;text-decoration:none;border-radius:6px;font-weight:bold;margin:20px 0;font-size:14px;">${label}</a>
+    </center>
+  `;
 }
 
 const EMAIL_NOTIFICATIONS_ENABLED = true;
@@ -272,6 +295,7 @@ export async function sendPayslipEmail(
           <p>Dear ${employeeName},</p>
           <p>Your payslip for <strong>${month} ${year}</strong> is now available. Please find the details below:</p>
           ${payslipHtml}
+          ${actionButton('/self-service', 'View Payslip', '#16a34a')}
           <p style="margin-top: 20px;">If you have any questions regarding your payslip, please contact the HR/Payroll team.</p>
         </div>
         <div class="footer">
@@ -315,6 +339,7 @@ export async function sendLeaveRequestEmail(
       <p><strong>Reason:</strong> ${reason || 'Not specified'}</p>
     </div>
     <p>Please log in to the HRMS portal to approve or reject this request.</p>
+    ${actionButton('/leaves', 'Review Leave Request')}
   `;
   return sendNotificationEmail(to, `Leave Request from ${employeeName}`, "Leave Request", body);
 }
@@ -339,6 +364,7 @@ export async function sendLeaveStatusEmail(
       <p><strong>To:</strong> ${toDate}</p>
       ${remarks ? `<p><strong>Remarks:</strong> ${remarks}</p>` : ''}
     </div>
+    ${actionButton('/leaves', 'View Leave Details', statusColor)}
   `;
   return sendNotificationEmail(to, `Leave ${statusText} - FCT Energy`, `Leave ${statusText}`, body);
 }
@@ -360,6 +386,7 @@ export async function sendLoanRequestEmail(
       <p><strong>Repayment:</strong> ${repaymentMonths} month(s)</p>
     </div>
     <p>Please log in to the HRMS portal to review this request.</p>
+    ${actionButton('/advance-loans', `Review ${typeLabel} Request`, '#f59e0b')}
   `;
   return sendNotificationEmail(to, `${typeLabel} Request from ${employeeName}`, `${typeLabel} Request`, body);
 }
@@ -382,6 +409,7 @@ export async function sendLoanStatusEmail(
       <p><strong>Amount:</strong> ₹${Number(amount).toLocaleString('en-IN')}</p>
       <p><strong>Status:</strong> ${statusText}</p>
     </div>
+    ${actionButton('/advance-loans', `View ${typeLabel} Details`, statusColor)}
   `;
   return sendNotificationEmail(to, `${typeLabel} ${statusText} - FCT Energy`, `${typeLabel} ${statusText}`, body);
 }
@@ -403,6 +431,7 @@ export async function sendAnnouncementEmail(
       <p style="margin:0;">${content}</p>
     </div>
     <p>Please log in to the HRMS portal for more details.</p>
+    ${actionButton('/announcements', 'View Announcement', '#8b5cf6')}
   `;
   return sendNotificationEmail(to, `Announcement: ${title}`, "Company Announcement", body);
 }
@@ -418,6 +447,7 @@ export async function sendAttendanceAlertEmail(
   const body = `
     <p>Dear ${employeeName},</p>
     <p>${details}</p>
+    ${actionButton('/attendance', 'View Attendance', color)}
   `;
   return sendNotificationEmail(to, `${heading} - FCT Energy`, heading, body);
 }
@@ -436,6 +466,7 @@ export async function sendExitNotificationEmail(
       <p><strong>Reason:</strong> ${reason || 'Not specified'}</p>
     </div>
     <p>Please ensure all clearance tasks are completed before your last working day. You can track your clearance status on the HRMS portal.</p>
+    ${actionButton('/exit', 'View Clearance Status', '#6366f1')}
   `;
   return sendNotificationEmail(to, "Exit Process Initiated - FCT Energy", "Exit Process Initiated", body);
 }
@@ -580,6 +611,7 @@ export async function sendDocumentPendingReminderEmail(
     </div>
     <p>Please ensure all documents are uploaded correctly through the Employee Self Service portal. If you have already submitted them, no action is needed — our HR team will review them shortly.</p>
     <p>For any questions, please reach out to the HR team.</p>
+    ${actionButton('/self-service', 'Upload Documents', '#f59e0b')}
   `;
   return sendNotificationEmail(to, "Reminder: Pending Documents", "Document Reminder", body);
 }
@@ -599,6 +631,7 @@ export async function sendDocumentRejectionEmail(
     </div>
     <p>Please re-upload the correct document through the Employee Self Service portal at your earliest convenience.</p>
     <p>If you have any questions, please reach out to the HR team.</p>
+    ${actionButton('/self-service', 'Re-upload Document', '#dc2626')}
   `;
   return sendNotificationEmail(to, `Document Rejected - ${documentName}`, "Document Review Update", body);
 }
@@ -620,6 +653,7 @@ export async function sendNewEmployeeWelcomeEmail(
     </div>
     <p>Please complete your onboarding tasks on the HRMS portal. Your HR team is here to help with any questions.</p>
     <p>We wish you a successful and fulfilling career with us!</p>
+    ${actionButton('/self-service', 'Go to HRMS Portal', '#16a34a')}
   `;
   return sendNotificationEmail(to, "Welcome to FCT Energy!", "Welcome Aboard!", body);
 }

@@ -16,6 +16,23 @@ const upload = multer({
   limits: { fileSize: 5 * 1024 * 1024 }
 });
 
+// Wraps a multer middleware so upload errors (e.g. file too large) come back
+// as JSON instead of a plain-text/HTML error the client can't parse.
+function uploadSingleJson(field: string) {
+  const mw = upload.single(field);
+  return (req: any, res: any, next: any) => {
+    mw(req, res, (err: any) => {
+      if (err) {
+        const msg = err.code === 'LIMIT_FILE_SIZE'
+          ? 'The attached file is too large. Maximum allowed size is 5 MB — please compress the file and try again.'
+          : `File upload failed: ${err.message || err}`;
+        return res.status(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ message: msg });
+      }
+      next();
+    });
+  };
+}
+
 // Helper function to sanitize employee data - convert empty strings to null for date fields
 function sanitizeEmployeeData(data: Record<string, any>): Record<string, any> {
   const dateFields = ['dateOfBirth', 'actualDateOfBirth', 'joinDate', 'confirmationDate', 'probationEndDate'];
@@ -66,6 +83,48 @@ function recomputeStatusByHours(currentStatus: string | null | undefined, hours:
   // leave / holiday / weekly_off / absent / on_duty / unknown — never touch
   return status;
 }
+// Re-tier late/early occurrences for the 26th–25th cycle containing `dateStr`.
+// Called after a regularization approval removes a day from the late/early tally so
+// remaining occurrences keep the correct tier (first 3 = grace, 4th+ = deducted).
+async function retierCycleLateEarly(employeeId: number, dateStr: string): Promise<void> {
+  try {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    let cs: Date, ce: Date;
+    if (d >= 26) {
+      cs = new Date(y, m - 1, 26);
+      ce = new Date(y, m, 25);
+    } else {
+      cs = new Date(y, m - 2, 26);
+      ce = new Date(y, m - 1, 25);
+    }
+    const start = format(cs, 'yyyy-MM-dd');
+    const end = format(ce, 'yyyy-MM-dd');
+    const logs = await storage.getAttendanceByDateRange(start, end, employeeId);
+
+    const lateLogs = logs
+      .filter((l: any) => l.status === 'late' || l.status === 'late_deducted')
+      .sort((a: any, b: any) => String(a.date).localeCompare(String(b.date)));
+    for (let i = 0; i < lateLogs.length; i++) {
+      const desired = i >= 3 ? 'late_deducted' : 'late';
+      if (lateLogs[i].status !== desired) {
+        await storage.updateAttendance(lateLogs[i].id, { status: desired });
+      }
+    }
+
+    const earlyLogs = logs
+      .filter((l: any) => l.status === 'early_departure' || l.status === 'early_deducted')
+      .sort((a: any, b: any) => String(a.date).localeCompare(String(b.date)));
+    for (let i = 0; i < earlyLogs.length; i++) {
+      const desired = i >= 3 ? 'early_deducted' : 'early_departure';
+      if (earlyLogs[i].status !== desired) {
+        await storage.updateAttendance(earlyLogs[i].id, { status: desired });
+      }
+    }
+  } catch (err: any) {
+    console.error('[RetierCycle] Failed:', err.message);
+  }
+}
+
 // One-time self-heal: fixes any attendance rows where status doesn't match work_hours.
 // Safe to run repeatedly — only touches rows that need correcting.
 async function selfHealAttendanceStatuses() {
@@ -81,6 +140,7 @@ async function selfHealAttendanceStatuses() {
         AND check_out IS NOT NULL
         AND work_hours IS NOT NULL
         AND status IN ('present', 'half_day', 'full_day_deduction')
+        AND COALESCE(regularization_status, '') <> 'approved'
         AND status <> CASE
           WHEN work_hours < 4.5 THEN 'full_day_deduction'
           WHEN work_hours >= 4.5 AND work_hours < 9 THEN 'half_day'
@@ -173,8 +233,8 @@ async function applyPunchToAttendance(
 
   // Recompute late status if the check-in instant changed (and not a protected status).
   if (!protectedStatuses.includes(status)) {
-	  
-	  status = await arrivalStatus(newCheckIn);
+          
+          status = await arrivalStatus(newCheckIn);
     //const prevCi = existing.checkIn ? new Date(existing.checkIn).getTime() : null;
     //if (prevCi === null || newCheckIn.getTime() !== prevCi) {
       //status = await arrivalStatus(newCheckIn);
@@ -270,6 +330,28 @@ export async function registerRoutes(
   app: Express
 ): Promise<Server> {
 
+  // Global API authentication guard
+  // All /api/* routes require an authenticated session, except the whitelist below.
+  const PUBLIC_API_PREFIXES = [
+    "/api/login",
+    "/api/logout",
+    "/api/forgot-password",
+    "/api/reset-password",
+    "/api/validate-reset-token",
+    "/api/auth/",
+    "/api/public/",
+    "/api/admin/setup",
+    "/api/external/",  // protected by API key, not session
+  ];
+  app.use((req, res, next) => {
+    const path = req.originalUrl.split("?")[0];
+    if (!path.startsWith("/api/")) return next();
+    const isPublic = PUBLIC_API_PREFIXES.some(p => path === p || path.startsWith(p));
+    if (isPublic) return next();
+    if (req.isAuthenticated && req.isAuthenticated()) return next();
+    return res.status(401).json({ message: "Unauthorized" });
+  });
+
   // Global RBAC middleware
   // Privileged roles get full access. Regular employees get only ESS routes.
   const RBAC_ALWAYS_ALLOWED = [
@@ -310,20 +392,22 @@ export async function registerRoutes(
     "/api/overtime",
   ];
   const RBAC_PRIVILEGED_ROLES = ["admin", "hr", "hr_manager", "payroll_team", "manager", "leadership", "asset_team"];
-  app.use(async (req, res, next) => {
+  app.use(async (req: any, res: any, next: any) => {
     try {
       const path = req.originalUrl.split("?")[0];
       if (!path.startsWith("/api/")) return next();
+      // Always allow public/auth paths
       if (RBAC_ALWAYS_ALLOWED.some(p => path === p || path.startsWith(p))) return next();
       if (!req.isAuthenticated || !req.isAuthenticated()) return next();
-      const user = req.user;
+      const user = req.user as any;
       const userEmail = user?.email || user?.claims?.email;
       if (!userEmail) return next();
       const emp = await storage.getEmployeeByEmail(userEmail);
       if (!emp) return res.status(403).json({ message: "You don't have access." });
-      const roles = (emp.accessRole || "employee").split(",").map((r) => r.trim().toLowerCase());
-      const isPrivileged = roles.some((r) => RBAC_PRIVILEGED_ROLES.includes(r));
+      const roles = (emp.accessRole || "employee").split(",").map((r: string) => r.trim().toLowerCase());
+      const isPrivileged = roles.some((r: string) => RBAC_PRIVILEGED_ROLES.includes(r));
       if (isPrivileged) return next();
+      // Regular employee: allow ESS routes + own profile + own payslip
       const isEss = RBAC_ESS_PREFIXES.some(p => path === p || path.startsWith(p + "/") || path.startsWith(p + "?"));
       const isOwnProfile = /^\/api\/employees\/\d+$/.test(path);
       const isOwnPayslip = /^\/api\/payroll\/\d+$/.test(path);
@@ -333,7 +417,6 @@ export async function registerRoutes(
       return next();
     }
   });
-
 
   // Dashboard Stats
   app.get(api.dashboard.stats.path, async (req, res) => {
@@ -430,6 +513,17 @@ export async function registerRoutes(
   });
 
   // Current user's employee info and access role
+  app.get("/api/me/employee", async (req, res) => {
+    const user = req.user as any;
+    const userEmail = user?.email || user?.claims?.email;
+    if (!userEmail) {
+      return res.status(401).json({ message: "Not authenticated" });
+    }
+    const emp = await storage.getEmployeeByEmail(userEmail);
+    if (!emp) return res.status(404).json({ message: "No employee record found for your account" });
+    res.json(emp);
+  });
+
   app.get("/api/me", async (req, res) => {
     const user = req.user as any;
     const userEmail = user?.email || user?.claims?.email;
@@ -526,6 +620,7 @@ export async function registerRoutes(
   });
 
   // Employees
+  // Fields that only admin/HR roles may see
   const SENSITIVE_EMPLOYEE_FIELDS = new Set([
     "bankAccountNumber", "ifscCode", "bankName", "branchName",
     "panNumber", "aadharNumber", "uanNumber", "pfNumber", "esiNumber",
@@ -536,46 +631,55 @@ export async function registerRoutes(
     "healthInsurancePolicyNumber", "lifeInsurancePolicyNumber", "personalAccidentPolicyNumber",
     "accessRole",
   ]);
+
   function stripSensitiveFields(emp: any): any {
-    const out = { ...emp };
-    for (const field of SENSITIVE_EMPLOYEE_FIELDS) { delete out[field]; }
-    return out;
+    const result = { ...emp };
+    for (const field of SENSITIVE_EMPLOYEE_FIELDS) {
+      delete result[field];
+    }
+    return result;
   }
 
   app.get(api.employees.list.path, async (req, res) => {
     const { authorized } = await checkUserRole(req, ["hr", "hr_manager", "payroll_team"]);
     const employees = await storage.getEmployees();
     const entityIdParam = req.query.entityId ? String(req.query.entityId) : null;
-    let result = entityIdParam
+    const filtered = entityIdParam
       ? (() => {
           const entityIds = entityIdParam.split(',').map(Number).filter(n => !isNaN(n));
           return entityIds.length > 0 ? employees.filter(e => e.entityId && entityIds.includes(e.entityId)) : employees;
         })()
       : employees;
-
     if (!authorized) {
+      // Non-privileged: return full list with sensitive fields stripped
+      // (needed for name resolution, birthday display, org chart etc.)
       const user = req.user as any;
       const userEmail = user?.email || user?.claims?.email;
       const selfEmail = userEmail?.toLowerCase();
-      return res.json(result.map((e: any) =>
+      return res.json(filtered.map(e =>
         e.email?.toLowerCase() === selfEmail ? e : stripSensitiveFields(e)
       ));
     }
-    res.json(result);
+    res.json(filtered);
   });
 
   app.get(api.employees.get.path, async (req, res) => {
     const emp = await storage.getEmployee(Number(req.params.id));
     if (!emp) return res.status(404).json({ message: "Not found" });
     const { authorized } = await checkUserRole(req, ["hr", "hr_manager", "payroll_team"]);
+    // Allow full data for admin/HR, or if the employee is viewing their own profile
     const user = req.user as any;
     const isSelf = user?.email && emp.email && user.email.toLowerCase() === emp.email.toLowerCase();
-    if (authorized || isSelf) return res.json(emp);
-    return res.status(403).json({ message: "Access denied." });
+    if (authorized || isSelf) {
+      return res.json(emp);
+    }
+    res.json(stripSensitiveFields(emp));
   });
 
   app.post(api.employees.create.path, async (req, res) => {
     try {
+      const { authorized } = await checkUserRole(req, ["hr", "hr_manager"]);
+      if (!authorized) return res.status(403).json({ message: "Access denied. HR role required." });
       const sanitizedBody = sanitizeEmployeeData(req.body);
       const input = api.employees.create.input.parse(sanitizedBody);
       // Auto-compute probation end date = join date + 180 days (if not explicitly provided)
@@ -584,11 +688,27 @@ export async function registerRoutes(
         d.setDate(d.getDate() + 180);
         (input as any).probationEndDate = d.toISOString().split('T')[0];
       }
+      const existing = await storage.getEmployees();
+      if (input.employeeCode) {
+        const dupCode = existing.find(e => (e.employeeCode || '').toLowerCase() === input.employeeCode!.toLowerCase());
+        if (dupCode) {
+          return res.status(409).json({ message: `Employee code ${input.employeeCode} is already used by ${dupCode.firstName} ${dupCode.lastName || ''} (${dupCode.status}). Use a different code or remove that record first.` });
+        }
+      }
+      if (input.email) {
+        const dupEmail = existing.find(e => (e.email || '').toLowerCase() === input.email.toLowerCase());
+        if (dupEmail) {
+          return res.status(409).json({ message: `Email ${input.email} is already used by ${dupEmail.firstName} ${dupEmail.lastName || ''} (${dupEmail.employeeCode || 'no code'}).` });
+        }
+      }
       const emp = await storage.createEmployee(input);
       res.status(201).json(emp);
-    } catch (err) {
+    } catch (err: any) {
       if (err instanceof z.ZodError) {
         return res.status(400).json({ message: err.errors[0].message });
+      }
+      if (err?.code === '23505') {
+        return res.status(409).json({ message: "An employee with this code or email already exists." });
       }
       throw err;
     }
@@ -641,7 +761,7 @@ export async function registerRoutes(
       const ALLOWED_INT_FIELDS = new Set([
         "departmentId", "entityId", "salaryStructureId", "shiftId", "projectId", "vicePresidentId", "noticeBuyoutPayments",
       ]);
-      const ALLOWED_BOOL_FIELDS = new Set(["attendanceExempt"]);
+      const ALLOWED_BOOL_FIELDS = new Set(["attendanceExempt", "remoteLoginAuthorized", "compOffEligible"]);
       const BLOCKED_FIELDS = new Set(["id", "employeeCode", "password", "profileImageUrl", "createdAt", "updatedAt", ]);
 
       const invalidFields = fields.filter((f: string) => !ALLOWED_TEXT_FIELDS.has(f) && !ALLOWED_INT_FIELDS.has(f) && !ALLOWED_BOOL_FIELDS.has(f) && f !== matchField);
@@ -701,11 +821,30 @@ export async function registerRoutes(
             }
             updateData[field] = parsed;
           } else if (ALLOWED_BOOL_FIELDS.has(field)) {
-            updateData[field] = val === "true" || val === "1" || val === true;
+            const strVal = String(val).trim().toLowerCase();
+            const numVal = parseFloat(strVal);
+            updateData[field] = strVal === "true" || strVal.startsWith("yes") || strVal === "authorized" || val === true || (!isNaN(numVal) && numVal !== 0);
           } else if (ALLOWED_TEXT_FIELDS.has(field)) {
             let textVal = String(val).trim();
             if (field === 'accessRole') {
               textVal = textVal.replace(/,\s*$/, '').replace(/^\s*,/, '').trim();
+            }
+            // For manager/HOD fields stored as TEXT (employee code), resolve name or numeric ID to code
+            if (field === 'reportingManagerId' || field === 'hodId' || field === 'vicePresidentId') {
+              const lookupVal = textVal.toLowerCase();
+              const found = allEmployees.find((e: any) => {
+                const fullName = `${e.firstName || ""} ${e.middleName || ""} ${e.lastName || ""}`.replace(/\s+/g, " ").trim().toLowerCase();
+                const shortName = `${e.firstName || ""} ${e.lastName || ""}`.replace(/\s+/g, " ").trim().toLowerCase();
+                return e.employeeCode?.toLowerCase() === lookupVal
+                  || String(e.id) === lookupVal
+                  || fullName === lookupVal
+                  || shortName === lookupVal
+                  || e.email?.toLowerCase() === lookupVal;
+              });
+              if (found) {
+                textVal = found.employeeCode;
+              }
+              // If no match, store as-is (already a code or unknown value)
             }
             updateData[field] = textVal;
           }
@@ -807,6 +946,8 @@ export async function registerRoutes(
   });
 
   app.delete(api.employees.delete.path, async (req, res) => {
+    const { authorized } = await checkUserRole(req, ["hr", "hr_manager"]);
+    if (!authorized) return res.status(403).json({ message: "Access denied. HR role required." });
     await storage.deleteEmployee(Number(req.params.id));
     res.status(204).send();
   });
@@ -1036,27 +1177,31 @@ app.delete("/api/departments/:id", async (req, res) => {
 
   // Documents
   app.get(api.documents.list.path, async (req, res) => {
-    const user = req.user;
+    const user = req.user as any;
     const userEmail = user?.email || user?.claims?.email;
     let employeeId = req.query.employeeId ? Number(req.query.employeeId) : undefined;
+
     if (userEmail) {
       const currentEmp = await storage.getEmployeeByEmail(userEmail);
       if (currentEmp) {
-        const roles = (currentEmp.accessRole || 'employee').split(',').map((r) => r.trim().toLowerCase());
-        const isPriv = roles.includes('admin') || roles.includes('hr') || roles.includes('hr_manager');
-        if (!isPriv) employeeId = currentEmp.id;
+        const roles = (currentEmp.accessRole || 'employee').split(',').map((r: string) => r.trim().toLowerCase());
+        const isPrivileged = roles.includes('admin') || roles.includes('hr') || roles.includes('hr_manager');
+        if (!isPrivileged) {
+          employeeId = currentEmp.id;
+        }
       }
     }
+
     const docs = await storage.getDocuments(employeeId);
     // Strip heavy Base64 file content from list payloads — only metadata is needed
     // for the Document Management UI. The actual file is fetched on-demand via
     // GET /api/documents/:id/file when the user clicks Download / View.
-    const docsLite = docs.map((d) => {
+    const docsLite = docs.map((d: any) => {
       const { fileData, ...rest } = d;
       return rest;
     });
     res.json(docsLite);
-  });;
+  });
 
   app.post(api.documents.create.path, async (req, res) => {
     const input = api.documents.create.input.parse(req.body);
@@ -1291,9 +1436,9 @@ app.delete("/api/departments/:id", async (req, res) => {
     if (userEmail) {
       const currentEmp = await storage.getEmployeeByEmail(userEmail);
       if (currentEmp) {
-        const roles = (currentEmp.accessRole || 'employee').split(',').map((r) => r.trim().toLowerCase());
-        const isPriv = roles.includes('admin') || roles.includes('hr') || roles.includes('hr_manager') || roles.includes('manager') || roles.includes('leadership');
-        if (!isPriv) {
+        const roles = (currentEmp.accessRole || 'employee').split(',').map((r: string) => r.trim().toLowerCase());
+        const isPrivileged = roles.includes('admin') || roles.includes('hr') || roles.includes('hr_manager') || roles.includes('manager') || roles.includes('leadership');
+        if (!isPrivileged) {
           employeeId = currentEmp.id;
         }
       }
@@ -1313,16 +1458,6 @@ app.delete("/api/departments/:id", async (req, res) => {
     const now = new Date();
 
     const emp = await storage.getEmployee(employeeId);
-    if (emp) {
-      const locCode = (emp.locationCode || emp.location || '').toLowerCase();
-      const locPerm = (emp.locationPermission || 'office').toLowerCase();
-      const isGurgaon = locCode.includes('gurgaon') || locCode.includes('gurugram');
-      if (isGurgaon && (locPerm === 'remote' || locPerm === 'hybrid') && !emp.remoteLoginAuthorized) {
-        return res.status(403).json({
-          message: "Remote login is blocked for Gurgaon location. Prior Authorization from MD & CEO is required. Please contact HR to enable remote access."
-        });
-      }
-    }
 
     const existing = await storage.getAttendanceByDate(employeeId, today);
     
@@ -1494,11 +1629,7 @@ app.delete("/api/departments/:id", async (req, res) => {
       status = cycleEarlyCount >= 3 ? 'early_deducted' : 'early_departure';
     }
 
-    if (parseFloat(workHours) < 4.5) {
-      status = 'full_day_deduction';
-    } else if (parseFloat(workHours) < 9 && parseFloat(workHours) >= 4.5 && status === 'present') {
-      status = 'half_day';
-    }
+    status = recomputeStatusByHours(status, parseFloat(workHours));
 
     const att = await storage.updateAttendance(existing.id, {
       checkOut: checkOutTime,
@@ -1545,33 +1676,40 @@ app.delete("/api/departments/:id", async (req, res) => {
 
       const employees = await storage.getEmployees();
       const activeEmployees = employees.filter(e => e.status === 'active');
-	  // Determine which employee IDs this requester is allowed to see in cycle stats
-		const reqUser = req.user as any;
-		const reqEmail = reqUser?.email || reqUser?.claims?.email;
-		const reqEmployee = reqEmail ? employees.find((e: any) => e.email?.toLowerCase() === reqEmail.toLowerCase()) : null;
-		const reqRoles = (reqEmployee?.accessRole || 'employee').split(',').map((r: string) => r.trim());
-		const reqIsAdmin = reqRoles.includes('admin');
-		const reqIsHr = reqRoles.includes('hr') || reqRoles.includes('hr_manager');
 
-		let allowedEmpIds: Set<number> | null = null;
-		if (!reqIsAdmin && !reqIsHr && reqEmployee) {
-		  allowedEmpIds = new Set<number>();
-		  allowedEmpIds.add(reqEmployee.id);
-		  for (const emp of activeEmployees) {
-			if (
-			  emp.reportingManagerId === reqEmployee.employeeCode ||
-			  (emp as any).hodId === reqEmployee.employeeCode
-			) {
-			  allowedEmpIds.add(emp.id);
-			}
-		  }
-		}
+      // Determine which employee IDs this requester is allowed to see in cycle stats
+      const reqUser = req.user as any;
+      const reqEmail = reqUser?.email || reqUser?.claims?.email;
+      const reqEmployee = reqEmail ? employees.find((e: any) => e.email?.toLowerCase() === reqEmail.toLowerCase()) : null;
+      const reqRoles = (reqEmployee?.accessRole || 'employee').split(',').map((r: string) => r.trim());
+      const reqIsAdmin = reqRoles.includes('admin');
+      const reqIsHr = reqRoles.includes('hr') || reqRoles.includes('hr_manager');
+
+      let allowedEmpIds: Set<number> | null = null;
+      if (!reqIsAdmin && !reqIsHr) {
+        // Default to empty set — expanded below only if we find the employee record
+        allowedEmpIds = new Set<number>();
+        if (reqEmployee) {
+          allowedEmpIds.add(reqEmployee.id);
+          for (const emp of activeEmployees) {
+            if (
+              emp.reportingManagerId === reqEmployee.employeeCode ||
+              (emp as any).hodId === reqEmployee.employeeCode
+            ) {
+              allowedEmpIds.add(emp.id);
+            }
+          }
+        }
+      }
+
+      console.log('[cycle-stats]', { reqEmail, reqEmployeeId: reqEmployee?.id, reqEmployeeCode: reqEmployee?.employeeCode, reqIsAdmin, reqIsHr, allowedCount: allowedEmpIds === null ? 'ALL(null)' : allowedEmpIds.size });
+
       const presentToday = todayLogs.filter(l => ['present', 'late', 'late_deducted', 'early_departure', 'early_deducted'].includes(l.status || '')).length;
       const lateToday = todayLogs.filter(l => ['late', 'late_deducted', 'half_day'].includes(l.status || '')).length;
 
       const employeeCycleStats: Record<number, { lateCount: number; earlyCount: number; lateDeducted: number; earlyDeducted: number; name: string; code: string; department: string }> = {};
       for (const emp of activeEmployees) {
-		  if (allowedEmpIds && !allowedEmpIds.has(emp.id)) continue;
+        if (allowedEmpIds && !allowedEmpIds.has(emp.id)) continue;
         const empLogs = cycleLogs.filter(l => l.employeeId === emp.id);
         const lateCount = empLogs.filter(l => l.status === 'late' || l.status === 'late_deducted').length;
         const earlyCount = empLogs.filter(l => l.status === 'early_departure' || l.status === 'early_deducted').length;
@@ -1617,6 +1755,7 @@ app.delete("/api/departments/:id", async (req, res) => {
       const filteredTodayLogs = allowedEmpIds
         ? todayLogs.filter(l => allowedEmpIds!.has(Number(l.employeeId)))
         : todayLogs;
+      console.log('[cycle-stats-filter]', { totalToday: todayLogs.length, filteredToday: filteredTodayLogs.length });
       const todayEmployeeIds = [...new Set(filteredTodayLogs.map(l => l.employeeId))];
       let todayDetailedLogs: any[] = [];
       for (const empId of todayEmployeeIds) {
@@ -1699,6 +1838,7 @@ app.delete("/api/departments/:id", async (req, res) => {
       const startStr = format(cycleStart, 'yyyy-MM-dd');
       const endStr = format(cycleEnd, 'yyyy-MM-dd');
 
+      const __t0 = Date.now();
       const cycleAttendance = await storage.getAttendanceByDateRange(startStr, endStr);
 
       const holidays = await storage.getHolidays();
@@ -1731,6 +1871,8 @@ app.delete("/api/departments/:id", async (req, res) => {
         cursor.setDate(cursor.getDate() + 1);
       }
 
+      const todayStr = format(new Date(), 'yyyy-MM-dd');
+
       const employees = await storage.getEmployees();
       const activeEmployees = employees.filter(e => e.status === 'active');
 
@@ -1744,6 +1886,7 @@ app.delete("/api/departments/:id", async (req, res) => {
       }> = [];
 
       const allOdRequests = await storage.getOnDutyRequests({ status: 'approved' });
+      const __tDb = Date.now();
 
       for (const emp of activeEmployees) {
         const empAttendance = cycleAttendance.filter(a => a.employeeId === emp.id);
@@ -1779,7 +1922,11 @@ app.delete("/api/departments/:id", async (req, res) => {
           const att = attMap[d];
           const leaveCode = leaveDateMap[d];
 
-          if (isHol && att && att.checkIn) {
+          if ((isHol || isWO) && ((att && att.status === 'on_duty') || empOdDates.has(d))) {
+            // Approved OD on a holiday or weekly off counts as on-duty work
+            dailyCodes[d] = 'OD';
+            summary.present++;
+          } else if (isHol && att && att.checkIn) {
             dailyCodes[d] = 'WH';
             summary.present++;
           } else if (isHol) {
@@ -1794,9 +1941,11 @@ app.delete("/api/departments/:id", async (req, res) => {
           } else if (leaveCode) {
             if (leaveCode.startsWith('HD(')) {
               if (att && att.checkIn) {
+                // Employee came in — half-day leave + half-day present
                 dailyCodes[d] = leaveCode;
                 summary.halfDay++;
               } else {
+                // Employee absent all day — half-day leave + other half is HLWP
                 dailyCodes[d] = leaveCode + '/HLWP';
                 summary.halfDay++;
                 summary.lop++;
@@ -1809,7 +1958,10 @@ app.delete("/api/departments/:id", async (req, res) => {
               summary.leaves++;
             }
           } else if (att) {
-            if (att.status === 'full_day_deduction') {
+            if (att.status === 'on_duty' || empOdDates.has(d)) {
+              dailyCodes[d] = 'OD';
+              summary.present++;
+            } else if (att.status === 'full_day_deduction') {
               dailyCodes[d] = 'LWP';
               summary.lop++;
             } else if (att.checkIn && !att.checkOut && att.regularizationStatus !== 'approved') {
@@ -1818,7 +1970,7 @@ app.delete("/api/departments/:id", async (req, res) => {
             } else if (att.status === 'half_day') {
               dailyCodes[d] = 'HD(P)';
               summary.halfDay++;
-            } else if (att.status === 'regularized') {
+            } else if (att.status === 'regularized' || att.regularizationStatus === 'approved') {
               dailyCodes[d] = 'PR';
               summary.present++;
             } else if (att.status === 'late' || att.status === 'late_deducted') {
@@ -1834,6 +1986,8 @@ app.delete("/api/departments/:id", async (req, res) => {
           } else if (empOdDates.has(d)) {
             dailyCodes[d] = 'OD';
             summary.present++;
+          } else if (d > todayStr) {
+            dailyCodes[d] = '-';
           } else {
             dailyCodes[d] = 'A';
             summary.absent++;
@@ -1850,6 +2004,10 @@ app.delete("/api/departments/:id", async (req, res) => {
         });
       }
 
+      const __tEnd = Date.now();
+      if (__tEnd - __t0 > 3000) {
+        console.warn(`[sheet-perf] total=${__tEnd - __t0}ms db=${__tDb - __t0}ms build=${__tEnd - __tDb}ms attRows=${cycleAttendance.length} emps=${activeEmployees.length} od=${allOdRequests.length} leaves=${approvedLeaves.length}`);
+      }
       res.json({ cycleStart: startStr, cycleEnd: endStr, dates, sheet });
     } catch (err: any) {
       console.error("Attendance sheet error:", err);
@@ -1868,24 +2026,51 @@ app.delete("/api/departments/:id", async (req, res) => {
       if (!reason) return res.status(400).json({ message: "reason required" });
       if (!attendanceId && !date) return res.status(400).json({ message: "attendanceId or date required" });
 
-      const storedReason = regType === 'late_login' ? `[Late Login] ${reason}` : reason;
+      // Prefix reason with type for display in approval list (actual check-in time added for late logins below)
+      let storedReason = regType === 'late_login' ? `[Late Login] ${reason}` : reason;
 
       let record = attendanceId ? await storage.getAttendanceById(attendanceId) : null;
+
+      // Block regularization for future dates
+      const regTargetDate = date || record?.date;
+      if (regTargetDate) {
+        const todayStr = format(new Date(), 'yyyy-MM-dd');
+        if (regTargetDate > todayStr) {
+          return res.status(400).json({ message: "Regularization cannot be submitted for a future date." });
+        }
+      }
+
+      // Block regularization when an approved leave already covers the target date
+      if (regTargetDate && currentEmployee) {
+        const approvedLeaves = await storage.getLeaveRequests(currentEmployee.id, 'approved');
+        const coveredByLeave = approvedLeaves.some(
+          (l: any) => l.startDate <= regTargetDate && l.endDate >= regTargetDate
+        );
+        if (coveredByLeave) {
+          return res.status(400).json({ message: `An approved leave already covers ${regTargetDate}, so regularization is not required.` });
+        }
+      }
 
       // Late login path — must have existing record with check-in after 9:30 AM
       if (regType === 'late_login') {
         if (!currentEmployee) return res.status(403).json({ message: "Employee not found" });
         const existing = record || (date ? await storage.getAttendanceByDate(currentEmployee.id, date) : null);
-        if (!existing) return res.status(400).json({ message: "No attendance record found for this date." });
+        if (!existing) return res.status(400).json({ message: "No attendance record found for this date. Late login regularization requires an existing check-in." });
         if (!existing.checkIn) return res.status(400).json({ message: "No check-in time found for this date." });
         const ci = new Date(existing.checkIn);
-        const ciMinutes = ci.getHours() * 60 + ci.getMinutes();
-        if (ciMinutes <= 9 * 60 + 30) {
-          return res.status(400).json({ message: `Check-in at ${String(ci.getHours()).padStart(2,'0')}:${String(ci.getMinutes()).padStart(2,'0')} is not late enough. Regularization is only allowed for check-ins after 9:30 AM.` });
+        // check_in is stored as a UTC instant; convert to IST (UTC+5:30) for validation and display
+        const istTotalMinutes = (((ci.getUTCHours() * 60 + ci.getUTCMinutes()) + 330) % 1440);
+        const istH = Math.floor(istTotalMinutes / 60);
+        const istM = istTotalMinutes % 60;
+        if (istTotalMinutes <= 9 * 60 + 30) {
+          return res.status(400).json({ message: `Check-in at ${String(istH).padStart(2,'0')}:${String(istM).padStart(2,'0')} is not late enough. Regularization is only allowed for check-ins after 9:30 AM.` });
         }
         if (existing.regularizationStatus === 'pending') {
           return res.status(400).json({ message: `A regularization request for this date is already pending approval.` });
         }
+        // Include the actual login time in the stored reason, e.g. "[Late Login-9:36] traffic jam"
+        const actualTime = `${istH}:${String(istM).padStart(2, '0')}`;
+        storedReason = `[Late Login-${actualTime}] ${reason}`;
         const updated = await storage.updateAttendance(existing.id, {
           regularizationStatus: 'pending',
           regularizationReason: storedReason,
@@ -1920,7 +2105,7 @@ app.delete("/api/departments/:id", async (req, res) => {
             checkOut: requestedCheckOut ? new Date(requestedCheckOut) : null as any,
             status: 'absent',
             regularizationStatus: 'pending',
-            regularizationReason: reason,
+            regularizationReason: storedReason,
           } as any);
           return res.json(record);
         }
@@ -1934,24 +2119,7 @@ app.delete("/api/departments/:id", async (req, res) => {
         return res.status(403).json({ message: "You can only regularize your own attendance" });
       }
 
-      const attDate = new Date(record.date + 'T00:00:00');
-      const now = new Date();
-      const dayOfMonth = now.getDate();
-      if (dayOfMonth >= 26) {
-        const lockCycleEnd = new Date(now.getFullYear(), now.getMonth(), 25);
-        if (attDate <= lockCycleEnd) {
-          return res.status(400).json({ 
-            message: "Attendance records for the previous cycle are locked after the 26th. Regularization is not allowed for dates in a locked cycle." 
-          });
-        }
-      } else {
-        const prevCycleEnd = new Date(now.getMonth() === 0 ? now.getFullYear() - 1 : now.getFullYear(), now.getMonth() === 0 ? 11 : now.getMonth() - 1, 25);
-        if (attDate <= prevCycleEnd) {
-          return res.status(400).json({ 
-            message: "Attendance records for the previous cycle are locked after the 26th. Regularization is not allowed for dates in a locked cycle." 
-          });
-        }
-      }
+      // [lock removed] previous-cycle regularization lock temporarily disabled to allow catch-up submissions.
 
             const updated = await storage.updateAttendance(record.id, {
         regularizationStatus: 'pending',
@@ -2009,19 +2177,28 @@ app.delete("/api/departments/:id", async (req, res) => {
       const targetRecord = await storage.getAttendanceById(parseInt(id));
       if (!targetRecord) return res.status(404).json({ message: "Attendance record not found" });
 
+      if (targetRecord.employeeId === currentEmployee.id) {
+        return res.status(403).json({ message: "You cannot approve, reject, or cancel your own regularization request. Only your reporting manager or HR can act on it." });
+      }
+
       const targetEmployee = await storage.getEmployee(targetRecord.employeeId);
       const currentRoles = (currentEmployee.accessRole || "employee").split(",").map((r: string) => r.trim());
       const isAdminOrHR = currentRoles.includes("admin") || currentRoles.includes("hr") || currentRoles.includes("hr_manager");
-      const isReportingManager = targetEmployee && targetEmployee.reportingManagerId === currentEmployee.employeeCode;
+      const isReportingManager = targetEmployee && (
+        targetEmployee.reportingManagerId === currentEmployee.employeeCode ||
+        String(targetEmployee.reportingManagerId) === String(currentEmployee.id)
+      );
 
       if (!isAdminOrHR && !isReportingManager) {
         return res.status(403).json({ message: "Only reporting manager or admin/HR can approve/reject regularizations" });
       }
 
-      const updates: any = { regularizationStatus: regStatus };
+      const updates: any = { regularizationStatus: regStatus, regularizationActionBy: currentEmployee.employeeCode };
       if (regStatus === 'approved') {
-        const isLateLogin = (targetRecord.regularizationReason || '').includes('[Late Login]');
+        const isLateLogin = (targetRecord.regularizationReason || '').includes('[Late Login');
+
         if (isLateLogin) {
+          // Fetch employee's shift start time (default 9:30 AM)
           let shiftStartHour = 9, shiftStartMin = 30;
           if (targetEmployee?.shiftId) {
             const empShift = await storage.getShift(targetEmployee.shiftId);
@@ -2031,14 +2208,17 @@ app.delete("/api/departments/:id", async (req, res) => {
               shiftStartMin = ssm;
             }
           }
+          // Set checkIn to shift start on the record's date (stored in UTC, shift time is IST = UTC+5:30)
           const recordDate = targetRecord.date;
           const [yr, mo, dy] = recordDate.split('-').map(Number);
           const shiftTotalMinutesIST = shiftStartHour * 60 + shiftStartMin;
-          const shiftTotalMinutesUTC = shiftTotalMinutesIST - 330;
+          const shiftTotalMinutesUTC = shiftTotalMinutesIST - 330; // subtract 5:30 IST offset
           const utcH = Math.floor(shiftTotalMinutesUTC / 60);
           const utcM = shiftTotalMinutesUTC % 60;
           const regularizedCheckIn = new Date(Date.UTC(yr, mo - 1, dy, utcH, utcM, 0));
           updates.checkIn = regularizedCheckIn;
+
+          // Keep actual checkOut (or approver-supplied)
           if (checkOut) updates.checkOut = new Date(checkOut);
           const effectiveCheckOut = checkOut
             ? new Date(checkOut)
@@ -2049,23 +2229,35 @@ app.delete("/api/departments/:id", async (req, res) => {
           }
           updates.status = 'regularized';
         } else {
+          // Absent-day regularization — use standard hour-based logic
           if (checkIn) updates.checkIn = new Date(checkIn);
           if (checkOut) updates.checkOut = new Date(checkOut);
-          const effectiveCheckIn = checkIn ? new Date(checkIn) : (targetRecord.checkIn ? new Date(targetRecord.checkIn) : null);
-          const effectiveCheckOut = checkOut ? new Date(checkOut) : (targetRecord.checkOut ? new Date(targetRecord.checkOut) : null);
+
+          const effectiveCheckIn = checkIn
+            ? new Date(checkIn)
+            : (targetRecord.checkIn ? new Date(targetRecord.checkIn) : null);
+          const effectiveCheckOut = checkOut
+            ? new Date(checkOut)
+            : (targetRecord.checkOut ? new Date(targetRecord.checkOut) : null);
+
           if (effectiveCheckIn && effectiveCheckOut) {
             const workHrs = ((effectiveCheckOut.getTime() - effectiveCheckIn.getTime()) / (1000 * 60 * 60)).toFixed(2);
             updates.workHours = workHrs;
-            const hrs = parseFloat(workHrs);
-            if (hrs >= 9) { updates.status = 'present'; }
-            else if (hrs >= 4.5) { updates.status = 'half_day'; }
-            else { updates.status = 'present'; }
+            updates.status = 'present';
           } else {
             updates.status = 'present';
           }
         }
       }
+
       const updated = await storage.updateAttendance(parseInt(id), updates);
+
+      // If approval removed this day from the late/early tally, re-tier the
+      // remaining late/early occurrences in the same 26th–25th cycle.
+      if (regStatus === 'approved' && ['late', 'late_deducted', 'early_departure', 'early_deducted'].includes(targetRecord.status || '')) {
+        await retierCycleLateEarly(targetRecord.employeeId, targetRecord.date);
+      }
+
       res.json(updated);
     } catch (err: any) {
       res.status(500).json({ message: err.message });
@@ -2085,12 +2277,15 @@ app.delete("/api/departments/:id", async (req, res) => {
       }
       const { rows } = req.body;
       if (!Array.isArray(rows) || rows.length === 0) return res.status(400).json({ message: "No rows provided" });
+
       const allEmployees = await storage.getEmployees();
       const empByCode: Record<string, any> = Object.fromEntries(allEmployees.map((e: any) => [e.employeeCode, e]));
       const results: any[] = [];
+
       for (const row of rows) {
         const emp = empByCode[String(row.employeeCode || '').trim()];
         if (!emp) { results.push({ ...row, success: false, error: `Employee not found: ${row.employeeCode}` }); continue; }
+
         // Normalise date: accept DD-MM-YYYY or YYYY-MM-DD
         let isoDate: string = String(row.date || '').trim();
         if (/^\d{2}-\d{2}-\d{4}$/.test(isoDate)) {
@@ -2103,18 +2298,23 @@ app.delete("/api/departments/:id", async (req, res) => {
           if (!t) return null;
           const parts = t.split(':').map(Number);
           if (parts.length < 2 || isNaN(parts[0]) || isNaN(parts[1])) return null;
+          const totalIstMin = parts[0] * 60 + parts[1];
+          const totalUtcMin = totalIstMin - 330; // IST → UTC
           const d = new Date(isoDate + 'T00:00:00Z');
           if (isNaN(d.getTime())) return null;
-          d.setUTCMinutes(d.getUTCMinutes() + parts[0] * 60 + parts[1] - 330);
+          // Handle negative UTC minutes (before 05:30 IST = before 00:00 UTC)
+          d.setUTCMinutes(d.getUTCMinutes() + totalUtcMin);
           return d;
         };
 
         let checkIn: Date | null = parseIstTime(row.checkIn);
         let checkOut: Date | null = parseIstTime(row.checkOut);
+
         let workHours: string | null = null;
         if (checkIn && checkOut && checkOut > checkIn) {
           workHours = ((checkOut.getTime() - checkIn.getTime()) / 3600000).toFixed(2);
         }
+
         try {
           const existing = await storage.getAttendanceByDate(emp.id, isoDate);
           if (existing) {
@@ -2126,13 +2326,25 @@ app.delete("/api/departments/:id", async (req, res) => {
             });
             results.push({ ...row, success: true, action: 'updated' });
           } else {
-            await storage.createAttendance({ employeeId: emp.id, date: row.date, ...(checkIn ? { checkIn } : {}), ...(checkOut ? { checkOut } : {}), status: row.status || 'present', ...(workHours ? { workHours } : {}) } as any);
+            await storage.createAttendance({
+              employeeId: emp.id,
+              date: isoDate,
+              ...(checkIn ? { checkIn } : {}),
+              ...(checkOut ? { checkOut } : {}),
+              status: row.status || 'present',
+              ...(workHours ? { workHours } : {}),
+            } as any);
             results.push({ ...row, success: true, action: 'created' });
           }
-        } catch (e: any) { results.push({ ...row, success: false, error: e.message }); }
+        } catch (e: any) {
+          results.push({ ...row, success: false, error: e.message });
+        }
       }
+
       res.json({ results, total: rows.length, success: results.filter((r: any) => r.success).length, errors: results.filter((r: any) => !r.success).length });
-    } catch (err: any) { res.status(500).json({ message: err.message }); }
+    } catch (err: any) {
+      res.status(500).json({ message: err.message });
+    }
   });
 
   app.post("/api/leave-requests/bulk-upload", async (req, res) => {
@@ -2148,11 +2360,13 @@ app.delete("/api/departments/:id", async (req, res) => {
       }
       const { rows } = req.body;
       if (!Array.isArray(rows) || rows.length === 0) return res.status(400).json({ message: "No rows provided" });
+
       const allEmployees = await storage.getEmployees();
       const empByCode: Record<string, any> = Object.fromEntries(allEmployees.map((e: any) => [e.employeeCode, e]));
       const leaveTypes = await storage.getLeaveTypes();
       const ltByCode: Record<string, any> = Object.fromEntries(leaveTypes.map((lt: any) => [lt.code.toUpperCase(), lt]));
       const results: any[] = [];
+
       for (const row of rows) {
         const emp = empByCode[String(row.employeeCode || '').trim()];
         if (!emp) { results.push({ ...row, success: false, error: `Employee not found: ${row.employeeCode}` }); continue; }
@@ -2161,12 +2375,28 @@ app.delete("/api/departments/:id", async (req, res) => {
         const status = String(row.status || 'approved').trim();
         const days = String(parseFloat(row.days) || 1);
         try {
-          await storage.createLeaveRequest({ employeeId: emp.id, leaveTypeId: lt.id, leaveType: lt.name, startDate: row.startDate, endDate: row.endDate, days, reason: row.reason || 'Bulk upload', status, approvedBy: status === 'approved' ? currentEmployee.employeeCode : null, approvedAt: status === 'approved' ? new Date() : null } as any);
+          await storage.createLeaveRequest({
+            employeeId: emp.id,
+            leaveTypeId: lt.id,
+            leaveType: lt.name,
+            startDate: row.startDate,
+            endDate: row.endDate,
+            days,
+            reason: row.reason || 'Bulk upload',
+            status,
+            approvedBy: status === 'approved' ? currentEmployee.employeeCode : null,
+            approvedAt: status === 'approved' ? new Date() : null,
+          } as any);
           results.push({ ...row, success: true, action: 'created' });
-        } catch (e: any) { results.push({ ...row, success: false, error: e.message }); }
+        } catch (e: any) {
+          results.push({ ...row, success: false, error: e.message });
+        }
       }
+
       res.json({ results, total: rows.length, success: results.filter((r: any) => r.success).length, errors: results.filter((r: any) => !r.success).length });
-    } catch (err: any) { res.status(500).json({ message: err.message }); }
+    } catch (err: any) {
+      res.status(500).json({ message: err.message });
+    }
   });
 
   app.get("/api/attendance/pending-regularizations", async (req, res) => {
@@ -2194,11 +2424,40 @@ app.delete("/api/departments/:id", async (req, res) => {
       });
 
       if (isAdminOrHR) {
-        res.json(result);
+        res.json(result.filter(r => r.employeeId !== currentEmployee.id));
       } else {
-        const teamRequests = result.filter(r => r.reportingManagerId === currentEmployee.employeeCode);
+        const teamRequests = result.filter(r => r.reportingManagerId === currentEmployee.employeeCode && r.employeeId !== currentEmployee.id);
         res.json(teamRequests);
       }
+    } catch (err: any) {
+      res.status(500).json({ message: err.message });
+    }
+  });
+
+  app.get("/api/attendance/regularization-history", async (req, res) => {
+    try {
+      const user = req.user as any;
+      const userEmail = user?.email || user?.claims?.email;
+      if (!userEmail) return res.status(401).json({ message: "Unauthorized" });
+      const currentEmployee = await storage.getEmployeeByEmail(userEmail);
+      if (!currentEmployee) return res.status(403).json({ message: "Employee not found" });
+
+      const currentRoles = (currentEmployee.accessRole || "employee").split(",").map((r: string) => r.trim());
+      const isAdminOrHR = currentRoles.includes("admin") || currentRoles.includes("hr") || currentRoles.includes("hr_manager");
+
+      if (isAdminOrHR) {
+        const all = await storage.getAttendanceWithRegularization();
+        const employees = await storage.getEmployees();
+        const empMap = Object.fromEntries(employees.map(e => [e.id, e]));
+        return res.json(all.map(a => ({
+          ...a,
+          employeeName: empMap[a.employeeId] ? `${empMap[a.employeeId].firstName} ${empMap[a.employeeId].lastName || ''}`.trim() : 'Unknown',
+          employeeCode: empMap[a.employeeId]?.employeeCode || '',
+        })));
+      }
+
+      const myRecords = await storage.getAttendanceWithRegularization(currentEmployee.id);
+      return res.json(myRecords);
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -2518,11 +2777,27 @@ app.delete("/api/departments/:id", async (req, res) => {
       res.json(balances);
     } else {
       const balances = await storage.getAllLeaveBalances();
-      res.json(balances);
+      const [allEmps, depts] = await Promise.all([storage.getEmployees(), storage.getDepartments()]);
+      const empById = new Map(allEmps.map((e: any) => [e.id, e]));
+      const deptById = new Map(depts.map((d: any) => [d.id, d.name]));
+      res.json(balances.map((b: any) => {
+        const e = empById.get(b.employeeId);
+        return {
+          ...b,
+          employeeCode: e?.employeeCode || '',
+          employeeName: e ? `${e.firstName} ${e.lastName || ''}`.trim() : '',
+          departmentName: (e?.departmentId && deptById.get(e.departmentId)) || '',
+        };
+      }));
     }
   });
 
   // Leaves
+  const stripLeaveFileData = (l: any) => {
+    const { medicalCertificateFileData, ...rest } = l;
+    return { ...rest, hasMedicalCertificateFile: rest.hasMedicalCertificateFile ?? !!medicalCertificateFileData };
+  };
+
   app.get(api.leave.list.path, async (req, res) => {
     const user = req.user as any;
     const userEmail = user?.email || user?.claims?.email;
@@ -2533,18 +2808,121 @@ app.delete("/api/departments/:id", async (req, res) => {
       const currentEmp = await storage.getEmployeeByEmail(userEmail);
       if (currentEmp) {
         const roles = (currentEmp.accessRole || 'employee').split(',').map((r: string) => r.trim().toLowerCase());
-        const isPrivileged = roles.includes('admin') || roles.includes('hr') || roles.includes('hr_manager') || roles.includes('manager') || roles.includes('leadership');
-        if (!isPrivileged) {
-          employeeId = currentEmp.id;
+        const isFullAccess = roles.includes('admin') || roles.includes('hr') || roles.includes('hr_manager') || roles.includes('leadership');
+        if (!isFullAccess) {
+          // Managers see their own + direct reportees' leaves only. Plain employees see only their own.
+          const allEmployees = await storage.getEmployees();
+          const scopeIds = new Set<number>([currentEmp.id]);
+          for (const e of allEmployees) {
+            if (e.reportingManagerId === currentEmp.employeeCode || String(e.reportingManagerId) === String(currentEmp.id)) {
+              scopeIds.add(e.id);
+            }
+          }
+          if (employeeId && !isNaN(employeeId)) {
+            if (!scopeIds.has(employeeId)) return res.json([]);
+            const scopedLeaves = await storage.getLeaveRequests(employeeId, status);
+            return res.json(scopedLeaves.map(stripLeaveFileData));
+          }
+          const allScoped = await storage.getLeaveRequests(undefined, status);
+          return res.json(allScoped.filter(l => scopeIds.has(l.employeeId)).map(stripLeaveFileData));
         }
       }
     }
 
     const leaves = await storage.getLeaveRequests(employeeId, status);
-    res.json(leaves);
+    res.json(leaves.map(stripLeaveFileData));
   });
 
-  app.post(api.leave.create.path, upload.single("medicalCertificateFile"), async (req, res) => {
+  // Serve the medical certificate file attached to a leave request.
+  // Access: the employee themself, their reporting chain manager, or admin/HR/leadership.
+  app.get("/api/leaves/:id/medical-certificate", async (req, res) => {
+    try {
+      const user = req.user as any;
+      const userEmail = user?.email || user?.claims?.email;
+      if (!userEmail) return res.status(401).json({ message: "Unauthorized" });
+      const currentEmp = await storage.getEmployeeByEmail(userEmail);
+      if (!currentEmp) return res.status(403).json({ message: "Forbidden" });
+
+      const leave: any = await storage.getLeaveRequestById(Number(req.params.id));
+      if (!leave) return res.status(404).json({ message: "Leave request not found" });
+
+      const roles = (currentEmp.accessRole || 'employee').split(',').map((r: string) => r.trim().toLowerCase());
+      const isPrivileged = roles.includes('admin') || roles.includes('hr') || roles.includes('hr_manager') || roles.includes('leadership');
+      let allowed = isPrivileged || leave.employeeId === currentEmp.id;
+      if (!allowed) {
+        const target = await storage.getEmployee(leave.employeeId);
+        allowed = !!target && (
+          target.reportingManagerId === currentEmp.employeeCode ||
+          String(target.reportingManagerId) === String(currentEmp.id) ||
+          (target as any).hodId === currentEmp.employeeCode ||
+          String((target as any).hodId) === String(currentEmp.id)
+        );
+      }
+      if (!allowed) return res.status(403).json({ message: "Forbidden" });
+
+      if (!leave.medicalCertificateFileData) {
+        if (leave.medicalCertificateUrl) return res.redirect(leave.medicalCertificateUrl);
+        return res.status(404).json({ message: "No medical certificate on this leave request" });
+      }
+      const buf = Buffer.from(leave.medicalCertificateFileData, "base64");
+      // Only whitelisted document types are rendered inline; anything else is
+      // forced to download as a generic binary to prevent stored-XSS via
+      // attacker-controlled HTML/SVG + MIME type.
+      const safeInlineTypes = new Set(["application/pdf", "image/jpeg", "image/png", "image/webp"]);
+      const mime = String(leave.medicalCertificateMimeType || "");
+      const isSafe = safeInlineTypes.has(mime);
+      const safeName = String(leave.medicalCertificateFileName || "medical-certificate").replace(/[^\w.\- ]/g, "_");
+      res.setHeader("Content-Type", isSafe ? mime : "application/octet-stream");
+      res.setHeader("Content-Disposition", `${isSafe ? "inline" : "attachment"}; filename="${safeName}"`);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.send(buf);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message });
+    }
+  });
+
+  // Attach a medical certificate to an existing leave request (e.g. records
+  // submitted before file uploads existed). Allowed: the employee themself, or
+  // HR/admin uploading on the employee's behalf. Only if no file is already
+  // stored (no tampering after the fact).
+  app.post("/api/leaves/:id/medical-certificate", uploadSingleJson("medicalCertificateFile"), async (req, res) => {
+    try {
+      const user = req.user as any;
+      const userEmail = user?.email || user?.claims?.email;
+      if (!userEmail) return res.status(401).json({ message: "Unauthorized" });
+      const currentEmp = await storage.getEmployeeByEmail(userEmail);
+      if (!currentEmp) return res.status(403).json({ message: "Forbidden" });
+
+      const leave: any = await storage.getLeaveRequestById(Number(req.params.id));
+      if (!leave) return res.status(404).json({ message: "Leave request not found" });
+      const roles = (currentEmp.accessRole || 'employee').split(',').map((r: string) => r.trim().toLowerCase());
+      const isPrivileged = roles.includes('admin') || roles.includes('hr') || roles.includes('hr_manager');
+      if (leave.employeeId !== currentEmp.id && !isPrivileged) {
+        return res.status(403).json({ message: "Only the employee who applied (or HR/admin) can upload the certificate" });
+      }
+      if (leave.medicalCertificateFileData) {
+        return res.status(409).json({ message: "A certificate is already attached to this leave request" });
+      }
+      if (!req.file) return res.status(400).json({ message: "No file uploaded" });
+      if (!["application/pdf", "image/jpeg", "image/png", "image/webp"].includes(req.file.mimetype)) {
+        return res.status(400).json({ message: "Only PDF, JPG, PNG or WebP files are allowed" });
+      }
+
+      const attached = await storage.attachMedicalCertificate(leave.id, {
+        fileName: req.file.originalname,
+        mimeType: req.file.mimetype,
+        fileData: req.file.buffer.toString("base64"),
+      });
+      if (!attached) {
+        return res.status(409).json({ message: "A certificate is already attached to this leave request" });
+      }
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ message: err.message });
+    }
+  });
+
+  app.post(api.leave.create.path, uploadSingleJson("medicalCertificateFile"), async (req, res) => {
     try {
       const body = req.body as any;
       const input = api.leave.create.input.parse({
@@ -2557,20 +2935,35 @@ app.delete("/api/departments/:id", async (req, res) => {
       const allHolidays = await storage.getHolidays();
       const holidayDates = new Set(allHolidays.map(h => h.date));
       let computedDays = 0;
-      if (input.days && parseFloat(input.days) === 0.5) {
+      const isSingleDay = startDate.getTime() === endDate.getTime();
+      if (input.days && parseFloat(input.days) === 0.5 && isSingleDay) {
+        // Half-day is only valid for a single date. Multi-day ranges always
+        // count working days (a half-day flag on a range is ignored).
         computedDays = 0.5;
       } else {
         const cursor = new Date(startDate);
         while (cursor <= endDate) {
           const dow = cursor.getDay();
           const dateStr = cursor.toISOString().split('T')[0];
-          if (dow !== 0 && dow !== 6 && !holidayDates.has(dateStr)) {
+          // Weekly-off = every Sunday + 2nd/4th Saturday only (1st/3rd/5th Sat are working days).
+          const satOrdinal = Math.ceil(cursor.getDate() / 7);
+          const isWeeklyOff = dow === 0 || (dow === 6 && (satOrdinal === 2 || satOrdinal === 4));
+          if (!isWeeklyOff && !holidayDates.has(dateStr)) {
             computedDays++;
           }
           cursor.setDate(cursor.getDate() + 1);
         }
       }
-      let days = computedDays > 0 ? computedDays : (input.days ? parseFloat(input.days) : Math.ceil((endDate.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24)) + 1);
+      let days: number;
+      if (computedDays > 0) {
+        days = computedDays;
+      } else if (isSingleDay) {
+        // Single date with no counted working day (e.g. a weekly-off/holiday): honor submitted value.
+        days = input.days ? parseFloat(input.days) : 1;
+      } else {
+        // Multi-day range with zero working days: never store a half-day — use the calendar span.
+        days = Math.ceil((endDate.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24)) + 1;
+      }
 
       // --- Duplicate leave date validation ---
       // Allow same-date overlap when both leaves are half-day on opposite halves
@@ -2615,37 +3008,54 @@ app.delete("/api/departments/:id", async (req, res) => {
         }
       }
 
+      // --- OD conflict validation (raw SQL) ---
+      const leaveIsHalf = !!input.halfDayPeriod || (input.days !== undefined && parseFloat(input.days as any) === 0.5);
+      const odConflictResult = await pool.query(
+        `SELECT id, date::text, od_type, status FROM on_duty_requests
+         WHERE employee_id = $1
+           AND status NOT IN ('rejected','cancelled')
+           AND date >= $2::date AND date <= $3::date`,
+        [input.employeeId, input.startDate, input.endDate]
+      );
+      for (const od of odConflictResult.rows) {
+        const odIsHalf = od.od_type === 'half_day';
+        if (!odIsHalf) {
+          return res.status(400).json({
+            message: `An OD request is already ${od.status} for ${od.date}. Please cancel the OD request before applying leave.`
+          });
+        }
+        if (!leaveIsHalf) {
+          return res.status(400).json({
+            message: `A half-day OD request is already ${od.status} for ${od.date}. You can apply a half-day leave for the other half.`
+          });
+        }
+      }
+
       const clubbingRules: Record<string, { can: string[]; cannot: string[] }> = {
-        EL: { can: ["SL", "ML", "PL", "BL", "CO", "LOP"], cannot: ["CL"] },
-        CL: { can: ["CO", "LOP"], cannot: ["EL", "SL", "ML", "PL", "BL"] },
-        SL: { can: ["EL", "ML", "PL", "BL", "CO", "LOP"], cannot: ["CL"] },
-        ML: { can: ["EL", "SL", "BL", "CO", "LOP"], cannot: ["CL", "PL"] },
-        PL: { can: ["EL", "SL", "BL", "CO", "LOP"], cannot: ["ML", "CL"] },
-        BL: { can: ["EL", "SL", "ML", "PL", "CO", "LOP"], cannot: ["CL"] },
-        CO: { can: ["EL", "CL", "SL", "ML", "PL", "BL", "LOP"], cannot: [] },
-        LOP: { can: ["EL", "CL", "SL", "ML", "PL", "BL", "CO"], cannot: [] },
+        EL: { can: ["SL", "ML", "PL", "BL", "CO", "LOP"], cannot: ["CL", "GL"] },
+        CL: { can: ["CO", "LOP"], cannot: ["EL", "SL", "ML", "PL", "BL", "GL"] },
+        GL: { can: ["CO", "LOP"], cannot: ["EL", "SL", "ML", "PL", "BL", "CL"] },
+        SL: { can: ["EL", "ML", "PL", "BL", "CO", "LOP"], cannot: ["CL", "GL"] },
+        ML: { can: ["EL", "SL", "BL", "CO", "LOP"], cannot: ["CL", "PL", "GL"] },
+        PL: { can: ["EL", "SL", "BL", "CO", "LOP"], cannot: ["ML", "CL", "GL"] },
+        BL: { can: ["EL", "SL", "ML", "PL", "CO", "LOP"], cannot: ["CL", "GL"] },
+        CO: { can: ["EL", "CL", "GL", "SL", "ML", "PL", "BL", "LOP"], cannot: [] },
+        LOP: { can: ["EL", "CL", "GL", "SL", "ML", "PL", "BL", "CO"], cannot: [] },
       };
 
       // --- Probation & eligibility validation ---
       const leaveEmployee = await storage.getEmployee(input.employeeId);
       if (leaveEmployee) {
-        const isProbation = (leaveEmployee.employmentStatus || '').toLowerCase() === 'probation';
         const joinDate = leaveEmployee.joinDate ? new Date(leaveEmployee.joinDate) : null;
-        const today = new Date();
-        const daysSinceJoining = joinDate ? Math.floor((today.getTime() - joinDate.getTime()) / (1000 * 60 * 60 * 24)) : 999;
 
-        const paidLeaveTypes = ['earned', 'paternity', 'maternity', 'bereavement'];
-        if (isProbation && paidLeaveTypes.includes(input.leaveType)) {
-          return res.status(400).json({ 
-            message: `Employees on probation cannot avail ${input.leaveType} leave. Only Casual Leave (CL), Sick Leave (SL), Comp Off (CO), and Loss of Pay (LOP) are available during probation.` 
-          });
-        }
-
+        // EL/ML/PL eligibility is based purely on 180 days of service from join date,
+        // NOT on probation status (an employee may complete 180 days while still marked as probation).
         const daysSinceJoiningAtStart = joinDate ? Math.floor((startDate.getTime() - joinDate.getTime()) / (1000 * 60 * 60 * 24)) : 999;
-        if (input.leaveType === 'earned' && daysSinceJoiningAtStart < 180) {
+        const serviceGatedTypes: Record<string, string> = { earned: 'Earned Leave (EL)', maternity: 'Maternity Leave (ML)', paternity: 'Paternity Leave (PL)' };
+        if (serviceGatedTypes[input.leaveType] && daysSinceJoiningAtStart < 180) {
           const eligibilityDate = joinDate ? new Date(joinDate.getTime() + 180 * 24 * 60 * 60 * 1000).toISOString().split('T')[0] : 'N/A';
           return res.status(400).json({ 
-            message: `Earned Leave (EL) is only available after completing 180 days of service (as per the Factories Act). You will be eligible from ${eligibilityDate}.` 
+            message: `${serviceGatedTypes[input.leaveType]} is only available after completing 180 days of service from the date of joining. You will be eligible from ${eligibilityDate}.` 
           });
         }
 
@@ -2655,8 +3065,8 @@ app.delete("/api/departments/:id", async (req, res) => {
         );
         const isOnNotice = exitRes.rows.length > 0;
 
-        if (isOnNotice && ['earned', 'casual', 'comp_off'].includes(input.leaveType)) {
-          const labelMap: Record<string, string> = { earned: 'Earned Leave (EL)', casual: 'Casual Leave (CL)', comp_off: 'Comp Off (CO)' };
+        if (isOnNotice && ['earned', 'casual', 'general', 'comp_off'].includes(input.leaveType)) {
+          const labelMap: Record<string, string> = { earned: 'Earned Leave (EL)', casual: 'Casual Leave (CL)', general: 'General Leave (GL)', comp_off: 'Comp Off (CO)' };
           return res.status(400).json({
             message: `${labelMap[input.leaveType]} cannot be availed during notice period. As per company policy, this leave type is not allowed after resignation/separation has been initiated.`
           });
@@ -2672,14 +3082,42 @@ app.delete("/api/departments/:id", async (req, res) => {
           });
         }
 
-        if (input.leaveType === 'casual' && days > 2) {
+        if (req.file && !["application/pdf", "image/jpeg", "image/png", "image/webp"].includes(req.file.mimetype)) {
+          return res.status(400).json({
+            message: "Medical certificate must be a PDF or an image (JPG, PNG, WebP)."
+          });
+        }
+
+        const isConsultant = (leaveEmployee.employmentType || '').toLowerCase().includes('consult')
+          || (leaveEmployee.employeeCode || '').toUpperCase().includes('CONSULTANT');
+
+        if (input.leaveType === 'casual' && days > 2 && !isConsultant) {
           if (daysSinceJoiningAtStart < 180) {
             return res.status(400).json({
               message: `Casual Leave (CL) cannot exceed 2 days at a time. Since you are not yet eligible for EL (requires 180 days of service), please reduce the duration to 2 days or less.`
             });
           }
-          input.leaveType = 'earned';
-          (input as any).autoConverted = true;
+          return res.status(400).json({
+            message: `Casual Leave (CL) cannot exceed 2 days at a time. Please reduce the duration to 2 days or less, or apply for Earned Leave (EL) instead.`
+          });
+        }
+
+        if (input.leaveType === 'general') {
+          let isConsultEntity = (leaveEmployee.entity || '').toString().toLowerCase().includes('consult');
+          if (!isConsultEntity && (leaveEmployee as any).entityId) {
+            const entRes = await pool.query(`SELECT name FROM entities WHERE id = $1`, [(leaveEmployee as any).entityId]);
+            isConsultEntity = ((entRes.rows[0]?.name || '') as string).toLowerCase().includes('consult');
+          }
+          if (!isConsultEntity) {
+            return res.status(400).json({
+              message: `General Leave (GL) is only available to employees under the Consultant entity.`
+            });
+          }
+          if (days > 2) {
+            return res.status(400).json({
+              message: `General Leave (GL) cannot exceed 2 days at a time. Please reduce the duration to 2 days or less.`
+            });
+          }
         }
       }
 
@@ -2704,20 +3142,51 @@ app.delete("/api/departments/:id", async (req, res) => {
       };
       const newCode = codeFor(input.leaveType);
       const newRules = newCode ? clubbingRules[newCode] : undefined;
-      if (newCode && newRules) {
+      {
         const oneDayMs = 24 * 60 * 60 * 1000;
-        const dayDiff = (a: Date, b: Date) => Math.round((a.getTime() - b.getTime()) / oneDayMs);
+        // Working-day check consistent with leave-day counting above:
+        // weekly off = every Sunday + 2nd/4th Saturday; holidays excluded.
+        const isWorkingDayForGap = (d: Date) => {
+          const dow = d.getDay();
+          const satOrdinal = Math.ceil(d.getDate() / 7);
+          const isWeeklyOff = dow === 0 || (dow === 6 && (satOrdinal === 2 || satOrdinal === 4));
+          return !isWeeklyOff && !holidayDates.has(d.toISOString().split('T')[0]);
+        };
+        // Working hours between two leaves: full working day = 9h; non-working
+        // days (Sundays, 2nd/4th Saturdays, holidays) = 0h. A half-day leave at
+        // the boundary leaves 4.5h of working time on its own date.
+        const workingGapHours = (earlierEnd: Date, earlierHalf: boolean, laterStart: Date, laterHalf: boolean) => {
+          let hours = 0;
+          if (earlierHalf && isWorkingDayForGap(earlierEnd)) hours += 4.5;
+          if (laterHalf && isWorkingDayForGap(laterStart)) hours += 4.5;
+          const cursor = new Date(earlierEnd.getTime() + oneDayMs);
+          while (cursor < laterStart) {
+            if (isWorkingDayForGap(cursor)) hours += 9;
+            cursor.setDate(cursor.getDate() + 1);
+          }
+          return hours;
+        };
         for (const existing of activeLeaves) {
           const exCode = codeFor(existing.leaveType);
-          if (!exCode || exCode === newCode) continue;
-          // Only enforce clubbing when the new leave is continuous with an existing
-          // leave (adjacent calendar days or overlapping). Non-adjacent leaves are
-          // independent and clubbing rules do not apply.
+          if (!exCode || !newCode || !newRules || exCode === newCode) continue;
+          // Enforce clubbing when the new leave is continuous with an existing
+          // leave: overlapping, or separated by less than 4.5 working (login)
+          // hours. 4.5+ hours of work between them (half day or more) breaks
+          // continuity. Weekends/holidays count as zero working hours, so a
+          // leave before and after a weekend IS treated as continuous.
           const exStart = new Date(existing.startDate);
           const exEnd = new Date(existing.endDate);
+          const exIsHalf = !!existing.halfDayPeriod || parseFloat(existing.days || '0') === 0.5;
           const isOverlapping = startDate <= exEnd && endDate >= exStart;
-          const isAdjacent = dayDiff(startDate, exEnd) === 1 || dayDiff(exStart, endDate) === 1;
-          if (!isOverlapping && !isAdjacent) continue;
+          let gapHours = Infinity;
+          if (!isOverlapping) {
+            if (exEnd < startDate) {
+              gapHours = workingGapHours(exEnd, exIsHalf, startDate, newIsHalf);
+            } else if (endDate < exStart) {
+              gapHours = workingGapHours(endDate, newIsHalf, exStart, exIsHalf);
+            }
+          }
+          if (!isOverlapping && gapHours >= 4.5) continue;
           if (newRules.cannot.includes(exCode)) {
             return res.status(400).json({
               message: `Can't apply ${newCode} continuously with ${exCode} (${existing.startDate} to ${existing.endDate}) because these leave types cannot be clubbed.`,
@@ -2726,6 +3195,49 @@ app.delete("/api/departments/:id", async (req, res) => {
           if (newRules.can.length > 0 && !newRules.can.includes(exCode)) {
             return res.status(400).json({
               message: `Can't apply ${newCode} continuously with ${exCode} (${existing.startDate} to ${existing.endDate}) because these leave types cannot be clubbed.`,
+            });
+          }
+        }
+
+        // --- Same-type continuity limit for CL ---
+        // Back-to-back CL requests (gap < half a working day; weekends/holidays
+        // count as zero gap) are treated as one continuous block. The block
+        // cannot exceed 2 days total, mirroring the single-request CL limit.
+        const clIsConsultant = ((leaveEmployee?.employmentType || '').toLowerCase().includes('consult'))
+          || ((leaveEmployee?.employeeCode || '').toUpperCase().includes('CONSULTANT'));
+        if (newCode === 'CL' && !clIsConsultant) {
+          // Build the full connected continuity block: start from the new
+          // request and transitively pull in every existing CL that is
+          // continuous with any member of the block (not just the new request).
+          type Seg = { start: Date; end: Date; startHalf: boolean; endHalf: boolean; days: number; label: string };
+          const existingCl: Seg[] = activeLeaves
+            .filter((l: any) => codeFor(l.leaveType) === 'CL')
+            .map((l: any) => {
+              const isHalf = !!l.halfDayPeriod || parseFloat(l.days || '0') === 0.5;
+              return { start: new Date(l.startDate), end: new Date(l.endDate), startHalf: isHalf, endHalf: isHalf, days: parseFloat(String(l.days || '0')) || 0, label: `${l.startDate} to ${l.endDate}` };
+            });
+          const block: Seg[] = [{ start: startDate, end: endDate, startHalf: newIsHalf, endHalf: newIsHalf, days, label: 'this request' }];
+          const isContinuous = (a: Seg, b: Seg) => {
+            const overlapping = a.start <= b.end && b.start <= a.end;
+            if (overlapping) return true;
+            if (a.end < b.start) return workingGapHours(a.end, a.endHalf, b.start, b.startHalf) < 4.5;
+            return workingGapHours(b.end, b.endHalf, a.start, a.startHalf) < 4.5;
+          };
+          let grew = true;
+          while (grew) {
+            grew = false;
+            for (let i = existingCl.length - 1; i >= 0; i--) {
+              if (block.some(m => isContinuous(m, existingCl[i]))) {
+                block.push(existingCl.splice(i, 1)[0]);
+                grew = true;
+              }
+            }
+          }
+          const combinedDays = block.reduce((s, m) => s + m.days, 0);
+          const continuous = block.filter(m => m.label !== 'this request').map(m => m.label);
+          if (continuous.length > 0 && combinedDays > 2) {
+            return res.status(400).json({
+              message: `Casual Leave (CL) cannot exceed 2 days in a row. This request is continuous with your existing CL (${continuous.join('; ')}) — combined it would be ${combinedDays} day(s). Please keep at least half a working day gap or apply for Earned Leave instead.`,
             });
           }
         }
@@ -2743,7 +3255,8 @@ app.delete("/api/departments/:id", async (req, res) => {
           const opening = parseFloat((balRow as any).opening || '0');
           const accrued = parseFloat((balRow as any).accrued || '0');
           const used = parseFloat((balRow as any).used || '0');
-          const total = opening + accrued;
+          const arrears = parseFloat((balRow as any).arrears || '0');
+          const total = opening + accrued + arrears;
           const remaining = Math.max(total - used, 0);
           if (days > remaining) {
             const typeLabel = matchedType.name || code;
@@ -2757,10 +3270,16 @@ app.delete("/api/departments/:id", async (req, res) => {
       const leave = await storage.createLeaveRequest({
         ...input,
         days: days.toString(),
-        halfDayPeriod: (req.body as any).halfDayPeriod || null,
+        halfDayPeriod: days === 0.5 ? ((req.body as any).halfDayPeriod || null) : null,
         leaveTypeId: matchedType?.id || null,
+        ...(req.file ? {
+          medicalCertificateFileName: req.file.originalname,
+          medicalCertificateMimeType: req.file.mimetype,
+          medicalCertificateFileData: req.file.buffer.toString("base64"),
+        } : {}),
       });
-      res.status(201).json(leave);
+      const { medicalCertificateFileData: _mcfd, ...leaveOut } = leave as any;
+      res.status(201).json({ ...leaveOut, hasMedicalCertificateFile: !!_mcfd });
 
       try {
         const leaveEmp = await storage.getEmployee(input.employeeId);
@@ -2833,7 +3352,10 @@ app.delete("/api/departments/:id", async (req, res) => {
       if (currentEmp && leaveEmployee) {
         const currentRoles = (currentEmp.accessRole || "employee").split(",").map((r: string) => r.trim());
         const isAdminOrHR = currentRoles.includes("admin") || currentRoles.includes("hr") || currentRoles.includes("hr_manager");
-        const isReportingManager = leaveEmployee.reportingManagerId === currentEmp.employeeCode;
+        const isReportingManager = (
+          leaveEmployee.reportingManagerId === currentEmp.employeeCode ||
+          String(leaveEmployee.reportingManagerId) === String(currentEmp.id)
+        );
         if (!isAdminOrHR && !isReportingManager) {
           return res.status(403).json({ error: "Only the reporting manager or admin can approve/reject leave requests" });
         }
@@ -2842,28 +3364,25 @@ app.delete("/api/departments/:id", async (req, res) => {
       const leave = await storage.updateLeaveStatus(leaveId, status, remarks);
 
       if (status === 'approved' && leave.leaveTypeId && leave.employeeId) {
-        const year = new Date().getFullYear();
+        const year = leave.startDate ? new Date(leave.startDate).getFullYear() : new Date().getFullYear();
         const days = parseFloat(leave.days || "1");
         const balances = await storage.getLeaveBalances(leave.employeeId);
         const existingBal = balances.find(b => b.leaveTypeId === leave.leaveTypeId && b.year === year);
 
         if (existingBal) {
           const newUsed = parseFloat(existingBal.used || "0") + days;
-          const leaveType = (await storage.getLeaveTypes()).find(t => t.id === leave.leaveTypeId);
-          const total = leaveType?.annualAllowance || 0;
+          const total = parseFloat(existingBal.opening || "0") + parseFloat(existingBal.accrued || "0");
           const newBalance = Math.max(total - newUsed, 0);
           await storage.updateLeaveBalanceUsed(existingBal.id, newUsed.toString(), newBalance.toString());
         } else {
-          const leaveType = (await storage.getLeaveTypes()).find(t => t.id === leave.leaveTypeId);
-          const total = leaveType?.annualAllowance || 0;
           await storage.createLeaveBalance({
             employeeId: leave.employeeId,
             leaveTypeId: leave.leaveTypeId,
             year,
             opening: "0",
-            accrued: total.toString(),
+            accrued: "0",
             used: days.toString(),
-            balance: Math.max(total - days, 0).toString(),
+            balance: "0",
           });
         }
       }
@@ -2896,13 +3415,29 @@ app.delete("/api/departments/:id", async (req, res) => {
       if (!existingLeave) return res.status(404).json({ error: "Leave request not found" });
 
       const currentRoles = (currentEmp.accessRole || "employee").split(",").map((r: string) => r.trim());
-      const isAdminOrHR = currentRoles.includes("admin") || currentRoles.includes("hr") || currentRoles.includes("hr_manager");
-      if (existingLeave.employeeId !== currentEmp.id && !isAdminOrHR) {
+      const isAdminOrHR = currentRoles.includes("admin") || currentRoles.includes("hr") || currentRoles.includes("hr_manager") || currentRoles.includes("manager");
+      const targetEmp = await storage.getEmployee(existingLeave.employeeId);
+      const isReportingManager = targetEmp && (
+        targetEmp.reportingManagerId === currentEmp.employeeCode ||
+        String(targetEmp.reportingManagerId) === String(currentEmp.id)
+      );
+      const isPrivileged = isAdminOrHR || isReportingManager;
+
+      if (existingLeave.employeeId !== currentEmp.id && !isPrivileged) {
         return res.status(403).json({ error: "You can only cancel your own leave requests" });
       }
 
       if (existingLeave.status === 'cancelled' || existingLeave.status === 'rejected') {
         return res.status(400).json({ error: `Leave is already ${existingLeave.status}` });
+      }
+
+      // Nobody can cancel their own approved leave — must contact HR/Manager
+      if (existingLeave.status === 'approved' && existingLeave.employeeId === currentEmp.id) {
+        return res.status(403).json({ error: "You cannot cancel your own approved leave. Please contact your Reporting Manager or HR to withdraw it." });
+      }
+      // Non-privileged employees cannot cancel others' approved leaves
+      if (existingLeave.status === 'approved' && !isPrivileged) {
+        return res.status(403).json({ error: "Approved leaves can only be cancelled by your Reporting Manager or HR. Please contact them to withdraw this leave." });
       }
 
       const wasApproved = existingLeave.status === 'approved';
@@ -2955,6 +3490,11 @@ app.delete("/api/departments/:id", async (req, res) => {
       const elType = allTypes.find(t => t.code === 'EL');
       if (!elType) return res.status(404).json({ error: "EL leave type not found" });
 
+      const priorRun = await pool.query(`SELECT run_at FROM leave_credit_runs WHERE credit_type='EL' AND period=$1 AND year=$2`, [quarter, year]);
+      if (priorRun.rows.length > 0) {
+        return res.status(409).json({ error: `EL credit for Q${quarter} ${year} was already run on ${format(new Date(priorRun.rows[0].run_at), 'dd MMM yyyy')}. It cannot be run twice.` });
+      }
+
       const employees = await storage.getEmployees();
       const activeEmployees = employees.filter((e: any) => e.status === 'active');
       let credited = 0;
@@ -2999,6 +3539,7 @@ app.delete("/api/departments/:id", async (req, res) => {
         results.push({ employeeId: emp.id, name: `${emp.firstName} ${emp.lastName || ''}`, status: 'credited', days: daysToCredit });
       }
 
+      await pool.query(`INSERT INTO leave_credit_runs (credit_type, period, year, run_by) VALUES ('EL', $1, $2, $3) ON CONFLICT (credit_type, period, year) DO NOTHING`, [quarter, year, userEmail]);
       res.json({ message: `EL quarterly credit completed for Q${quarter} ${year}`, credited, total: activeEmployees.length, results });
     } catch (err: any) {
       console.error("EL quarterly credit error:", err.message);
@@ -3025,6 +3566,24 @@ app.delete("/api/departments/:id", async (req, res) => {
       const slType = allTypes.find(t => t.code === 'SL');
       if (!clType || !slType) return res.status(404).json({ error: "CL or SL leave type not found" });
 
+      const priorRun = await pool.query(`SELECT run_at FROM leave_credit_runs WHERE credit_type='CL_SL' AND period=$1 AND year=$2`, [half, year]);
+      if (priorRun.rows.length > 0) {
+        return res.status(409).json({ error: `CL/SL credit for H${half} ${year} was already run on ${format(new Date(priorRun.rows[0].run_at), 'dd MMM yyyy')}. It cannot be run twice.` });
+      }
+      let glType = allTypes.find(t => t.code === 'GL');
+      if (!glType) {
+        glType = await storage.createLeaveType({
+          name: "General Leave", code: "GL", annualAllowance: 6.5, carryForward: false, isPaid: true,
+          description: "General Leave - bi-annually credited (3.25 days on Jan 1 & Jul 1), Consultant entity only",
+        });
+      }
+      const allEntities = await storage.getEntities();
+      const isConsultantEntity = (emp: any): boolean => {
+        const byText = (emp.entity || '').toString().toLowerCase().includes('consult');
+        const entName = emp.entityId ? (allEntities.find((en: any) => en.id === emp.entityId)?.name || '') : '';
+        return byText || entName.toLowerCase().includes('consult');
+      };
+
       const employees = await storage.getEmployees();
       const activeEmployees = employees.filter((e: any) => e.status === 'active');
       let credited = 0;
@@ -3046,18 +3605,27 @@ app.delete("/api/departments/:id", async (req, res) => {
         if (joinDate > halfEnd) daysToCredit = 0;
         if (daysToCredit <= 0) continue;
 
-        for (const leaveType of [clType, slType]) {
+        const typesToCredit: Array<{ type: any; credit: number }> = [
+          { type: clType, credit: daysToCredit },
+          { type: slType, credit: daysToCredit },
+        ];
+        if (glType && isConsultantEntity(emp)) {
+          const glCredit = Math.round((daysToCredit / 3.5) * 3.25 * 4) / 4;
+          if (glCredit > 0) typesToCredit.push({ type: glType, credit: glCredit });
+        }
+
+        for (const { type: leaveType, credit } of typesToCredit) {
           const balances = await storage.getLeaveBalances(emp.id);
           const existingBal = balances.find(b => b.leaveTypeId === leaveType.id && b.year === year);
 
           if (existingBal) {
-            const newAccrued = parseFloat(existingBal.accrued || "0") + daysToCredit;
-            const newBalance = parseFloat(existingBal.balance || "0") + daysToCredit;
+            const newAccrued = parseFloat(existingBal.accrued || "0") + credit;
+            const newBalance = parseFloat(existingBal.balance || "0") + credit;
             await storage.updateLeaveBalanceFields(existingBal.id, { accrued: newAccrued.toString(), balance: newBalance.toString() });
           } else {
             await storage.createLeaveBalance({
               employeeId: emp.id, leaveTypeId: leaveType.id, year,
-              opening: "0", accrued: daysToCredit.toString(), used: "0", balance: daysToCredit.toString(),
+              opening: "0", accrued: credit.toString(), used: "0", balance: credit.toString(),
             });
           }
         }
@@ -3065,6 +3633,7 @@ app.delete("/api/departments/:id", async (req, res) => {
         results.push({ employeeId: emp.id, name: `${emp.firstName} ${emp.lastName || ''}`, status: 'credited', days: daysToCredit });
       }
 
+      await pool.query(`INSERT INTO leave_credit_runs (credit_type, period, year, run_by) VALUES ('CL_SL', $1, $2, $3) ON CONFLICT (credit_type, period, year) DO NOTHING`, [half, year, userEmail]);
       res.json({ message: `CL/SL credit completed for H${half} ${year}`, credited, total: activeEmployees.length, results });
     } catch (err: any) {
       console.error("CL/SL credit error:", err.message);
@@ -3086,6 +3655,12 @@ app.delete("/api/departments/:id", async (req, res) => {
 
       const fromYear = req.body.year || new Date().getFullYear();
       const toYear = fromYear + 1;
+
+      const priorRun = await pool.query(`SELECT run_at FROM leave_credit_runs WHERE credit_type='YEAR_END' AND period=$1 AND year=$1`, [fromYear]);
+      if (priorRun.rows.length > 0) {
+        return res.status(409).json({ error: `Year-end process for ${fromYear} was already run on ${format(new Date(priorRun.rows[0].run_at), 'dd MMM yyyy')}. It cannot be run twice.` });
+      }
+
       const allTypes = await storage.getLeaveTypes();
       const elType = allTypes.find(t => t.code === 'EL');
       const lapseTypes = allTypes.filter(t => ['CL', 'SL', 'BL', 'CO'].includes(t.code || ''));
@@ -3133,9 +3708,96 @@ app.delete("/api/departments/:id", async (req, res) => {
         if (empResults.actions.length > 0) results.push(empResults);
       }
 
+      await pool.query(`INSERT INTO leave_credit_runs (credit_type, period, year, run_by) VALUES ('YEAR_END', $1, $1, $2) ON CONFLICT (credit_type, period, year) DO NOTHING`, [fromYear, userEmail]);
       res.json({ message: `Year-end leave process completed for ${fromYear} → ${toYear}`, processed: results.length, results });
     } catch (err: any) {
       console.error("Year-end leave process error:", err.message);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Recalculate leave balances: cap accrued at policy entitlement, rebuild used from approved leaves, balance = opening + accrued - used
+  app.post("/api/admin/leave-balance-recalculate", async (req, res) => {
+    try {
+      const user = req.user as any;
+      const userEmail = user?.email || user?.claims?.email;
+      if (!userEmail) return res.status(401).json({ error: "Unauthorized" });
+      const currentEmp = await storage.getEmployeeByEmail(userEmail);
+      const roles = (currentEmp?.accessRole || '').split(',').map((r: string) => r.trim());
+      if (!roles.includes('admin') && !roles.includes('hr') && !roles.includes('hr_manager')) {
+        return res.status(403).json({ error: "Admin/HR access required" });
+      }
+
+      const year = req.body.year || new Date().getFullYear();
+      const now = new Date();
+      const allTypes = await storage.getLeaveTypes();
+      const typeById = new Map(allTypes.map(t => [t.id, t]));
+
+      // Max accrual possible so far this year, per leave type code
+      const elapsedQuarters = year < now.getFullYear() ? 4 : Math.ceil((now.getMonth() + 1) / 3);
+      const elapsedHalves = year < now.getFullYear() ? 2 : (now.getMonth() < 6 ? 1 : 2);
+      const maxAccrualFor = (code: string, annualAllowance: number): number => {
+        if (code === 'EL') return 4.5 * elapsedQuarters;
+        if (code === 'CL' || code === 'SL') return 3.5 * elapsedHalves;
+        if (code === 'GL') return 3.25 * elapsedHalves;
+        if (code === 'CO' || code === 'LOP') return Number.POSITIVE_INFINITY;
+        return annualAllowance;
+      };
+
+      const allBalances = await storage.getAllLeaveBalances();
+      const allLeaves = await storage.getLeaveRequests();
+      const approvedLeaves = allLeaves.filter((l: any) => l.status === 'approved' && l.startDate && new Date(l.startDate).getFullYear() === year);
+
+      // Create missing balance rows for approved leaves that have none (so their 'used' is tracked)
+      for (const l of approvedLeaves) {
+        if (!l.employeeId || !l.leaveTypeId) continue;
+        const hasRow = allBalances.some(b => b.employeeId === l.employeeId && b.leaveTypeId === l.leaveTypeId && b.year === year);
+        if (!hasRow) {
+          const created = await storage.createLeaveBalance({
+            employeeId: l.employeeId, leaveTypeId: l.leaveTypeId, year,
+            opening: "0", accrued: "0", used: "0", balance: "0",
+          });
+          allBalances.push(created);
+        }
+      }
+
+      let fixed = 0;
+      const results: any[] = [];
+      for (const bal of allBalances) {
+        if (bal.year !== year) continue;
+        const lt = typeById.get(bal.leaveTypeId);
+        if (!lt) continue;
+
+        const opening = parseFloat(bal.opening || "0");
+        const oldAccrued = parseFloat(bal.accrued || "0");
+        const oldUsed = parseFloat(bal.used || "0");
+        const oldBalance = parseFloat(bal.balance || "0");
+
+        const cap = maxAccrualFor(lt.code || '', lt.annualAllowance || 0);
+        const newAccrued = Math.min(oldAccrued, cap);
+        const newUsed = approvedLeaves
+          .filter((l: any) => l.employeeId === bal.employeeId && l.leaveTypeId === bal.leaveTypeId)
+          .reduce((s: number, l: any) => s + parseFloat(l.days || "1"), 0);
+        const newBalance = Math.max(opening + newAccrued - newUsed, 0);
+
+        if (newAccrued !== oldAccrued || newUsed !== oldUsed || newBalance !== oldBalance) {
+          await storage.updateLeaveBalanceFields(bal.id, {
+            accrued: newAccrued.toString(),
+            used: newUsed.toString(),
+            balance: newBalance.toString(),
+          });
+          fixed++;
+          results.push({
+            employeeId: bal.employeeId, leaveType: lt.code,
+            before: { accrued: oldAccrued, used: oldUsed, balance: oldBalance },
+            after: { accrued: newAccrued, used: newUsed, balance: newBalance },
+          });
+        }
+      }
+
+      res.json({ message: `Leave balance recalculation completed for ${year}`, fixed, results });
+    } catch (err: any) {
+      console.error("Leave balance recalculate error:", err.message);
       res.status(500).json({ error: err.message });
     }
   });
@@ -3175,13 +3837,15 @@ app.delete("/api/departments/:id", async (req, res) => {
         subReports.forEach(sr => level2ReportIds.add(sr.id));
       }
       const hodReportIds = new Set(employees.filter(e => e.hodId === currentEmployee.employeeCode).map(e => e.id));
+      const vpReportIds = new Set(employees.filter(e => e.vicePresidentId != null && String(e.vicePresidentId) === String(currentEmployee.id)).map(e => e.id));
 
       const allRequests = await storage.getOnDutyRequests({ employeeId, status });
       const filtered = allRequests.filter(r =>
         r.employeeId === currentEmployee.id ||
         directReportIds.has(r.employeeId) ||
         (level2ReportIds.has(r.employeeId) && r.level1Status === 'approved') ||
-        (hodReportIds.has(r.employeeId) && r.level1Status === 'approved')
+        (hodReportIds.has(r.employeeId) && r.level1Status === 'approved') ||
+        (vpReportIds.has(r.employeeId) && r.level1Status === 'approved')
       );
       const enriched = filtered.map(r => {
         const emp = employees.find(e => e.id === r.employeeId);
@@ -3233,6 +3897,24 @@ app.delete("/api/departments/:id", async (req, res) => {
       if (days.length === 0) return res.status(400).json({ message: "No valid dates in range" });
       if (days.length > 31) return res.status(400).json({ message: "Date range cannot exceed 31 days" });
 
+      // Validate: check for conflicting leave requests on each date
+      const allLeaves = await storage.getLeaveRequests(currentEmployee.id);
+      const activeLeaves = allLeaves.filter((l: any) => l.status !== 'rejected' && l.status !== 'cancelled');
+
+      for (const d of days) {
+        const conflictingLeave = activeLeaves.find((l: any) => l.startDate <= d && l.endDate >= d);
+        if (conflictingLeave) {
+          const isLeaveHalfDay = parseFloat(conflictingLeave.days || '1') <= 0.5 || !!conflictingLeave.halfDayPeriod;
+          const isOdHalfDay = (odType || 'full_day') === 'half_day';
+          if (!isLeaveHalfDay) {
+            return res.status(400).json({ message: `A leave (${conflictingLeave.leaveType?.toUpperCase()}) is already applied for ${d}. Please cancel the leave before submitting an OD request.` });
+          }
+          if (isLeaveHalfDay && !isOdHalfDay) {
+            return res.status(400).json({ message: `A half-day leave is already applied for ${d}. You may submit a half-day OD for the other half.` });
+          }
+        }
+      }
+
       const createdAll = [] as any[];
       for (const d of days) {
         const created = await storage.createOnDutyRequest({
@@ -3250,6 +3932,34 @@ app.delete("/api/departments/:id", async (req, res) => {
         createdAll.push(created);
       }
       res.json(createdAll.length === 1 ? createdAll[0] : createdAll);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message });
+    }
+  });
+
+  app.patch("/api/on-duty-requests/:id/cancel", async (req, res) => {
+    try {
+      const user = req.user as any;
+      const userEmail = user?.email || user?.claims?.email;
+      if (!userEmail) return res.status(401).json({ message: "Unauthorized" });
+      const currentEmployee = await storage.getEmployeeByEmail(userEmail);
+      if (!currentEmployee) return res.status(403).json({ message: "Employee not found" });
+
+      const id = parseInt(req.params.id);
+      const allRequests = await storage.getOnDutyRequests({ employeeId: currentEmployee.id });
+      const request = allRequests.find(r => r.id === id);
+      if (!request) return res.status(404).json({ message: "OD request not found" });
+      if (request.employeeId !== currentEmployee.id) return res.status(403).json({ message: "You can only cancel your own requests" });
+      if (['approved', 'rejected', 'cancelled'].includes(request.status || '')) {
+        return res.status(400).json({ message: `Cannot cancel an OD request that is already ${request.status}` });
+      }
+
+      await pool.query(
+        `UPDATE on_duty_requests SET status = 'cancelled', level1_status = 'cancelled', level2_status = 'cancelled' WHERE id = $1`,
+        [id]
+      );
+      const { rows } = await pool.query(`SELECT * FROM on_duty_requests WHERE id = $1`, [id]);
+      res.json(rows[0]);
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -3274,7 +3984,10 @@ app.delete("/api/departments/:id", async (req, res) => {
       const requestingEmp = await storage.getEmployee(odRequest.employeeId);
       const currentRoles = (currentEmployee.accessRole || "employee").split(",").map((r: string) => r.trim());
       const isAdminOrHR = currentRoles.includes("admin") || currentRoles.includes("hr") || currentRoles.includes("hr_manager");
-      const isReportingManager = requestingEmp && requestingEmp.reportingManagerId === currentEmployee.employeeCode;
+      const isReportingManager = requestingEmp && (
+        requestingEmp.reportingManagerId === currentEmployee.employeeCode ||
+        String(requestingEmp.reportingManagerId) === String(currentEmployee.id)
+      );
 
       if (!isAdminOrHR && !isReportingManager) {
         return res.status(403).json({ message: "Only reporting manager or admin/HR can approve Level 1" });
@@ -3325,14 +4038,25 @@ app.delete("/api/departments/:id", async (req, res) => {
       let isManagersManager = false;
       if (requestingEmp && requestingEmp.reportingManagerId) {
         const employees = await storage.getEmployees();
-        const level1Manager = employees.find(e => e.employeeCode === requestingEmp.reportingManagerId);
-        if (level1Manager && level1Manager.reportingManagerId === currentEmployee.employeeCode) {
+        const level1Manager = employees.find(e =>
+          e.employeeCode === requestingEmp.reportingManagerId ||
+          String(e.id) === String(requestingEmp.reportingManagerId)
+        );
+        if (level1Manager && (
+          level1Manager.reportingManagerId === currentEmployee.employeeCode ||
+          String(level1Manager.reportingManagerId) === String(currentEmployee.id)
+        )) {
           isManagersManager = true;
         }
       }
-      const isHOD = requestingEmp && requestingEmp.hodId === currentEmployee.employeeCode;
+      const isHOD = requestingEmp && (
+        requestingEmp.hodId === currentEmployee.employeeCode ||
+        String(requestingEmp.hodId) === String(currentEmployee.id)
+      );
+      const isAssignedVP = requestingEmp && requestingEmp.vicePresidentId != null &&
+        String(requestingEmp.vicePresidentId) === String(currentEmployee.id);
 
-      if (!isAdminOrHR && !isManagersManager && !isHOD) {
+      if (!isAdminOrHR && !isManagersManager && !isHOD && !isAssignedVP) {
         return res.status(403).json({ message: "Only VP/manager's manager, HOD, or admin/HR can approve Level 2" });
       }
 
@@ -3350,24 +4074,28 @@ app.delete("/api/departments/:id", async (req, res) => {
       }
 
       const updated = await storage.updateOnDutyRequest(parseInt(id), updates);
-      
+
       // When fully approved, mark the OD date as on_duty in attendance
       if (approvalStatus === 'approved') {
         const odDate = typeof odRequest.date === 'string'
           ? odRequest.date.split('T')[0]
           : new Date(odRequest.date).toISOString().split('T')[0];
         const empId = odRequest.employeeId;
+
         const existing = await storage.getAttendanceByDate(empId, odDate);
         if (existing) {
-          const safeToOverride = ['absent', 'full_day_deduction', 'missed_punch', null, undefined].includes(existing.status) || !existing.status;
-          if (safeToOverride || (!existing.checkIn && !existing.checkOut)) {
+          // weekly_off and holiday are NOT protected: an approved OD on a
+          // weekly off or public holiday still counts as on-duty work.
+          const protectedStatuses = ['leave'];
+          if (!existing.status || !protectedStatuses.includes(existing.status)) {
             await storage.updateAttendance(existing.id, { status: 'on_duty' });
           }
         } else {
           await storage.createAttendance({ employeeId: empId, date: odDate, status: 'on_duty' } as any);
         }
       }
-            res.jsonres.json(updated);
+
+      res.json(updated);
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -3603,6 +4331,20 @@ res.status(201).json(created);
         return res.status(400).json({ error: "Comp-Off can only be requested for work done on weekends or holidays" });
       }
 
+      // Validate: employee must have a check-in on that date OR a fully approved OD (level1 + level2)
+      const attendanceRecord = await storage.getAttendanceByDate(currentEmployee.id, workDate);
+      const hasCheckIn = !!(attendanceRecord?.checkIn);
+
+      const odResult = await pool.query(
+        `SELECT 1 FROM on_duty_requests WHERE employee_id = $1 AND date = $2 AND level1_status = 'approved' AND level2_status = 'approved' AND status = 'approved' LIMIT 1`,
+        [currentEmployee.id, workDate]
+      );
+      const hasApprovedOD = odResult.rows.length > 0;
+
+      if (!hasCheckIn && !hasApprovedOD) {
+        return res.status(400).json({ error: "Comp-Off can only be requested if you have a check-in record or a fully approved OD (Level 1 & Level 2) for this date" });
+      }
+
       const existing = await storage.getCompOffRequests({ employeeId: currentEmployee.id });
       const alreadyExists = existing.find(r => r.workDate === workDate && r.status !== 'rejected');
       if (alreadyExists) {
@@ -3725,6 +4467,28 @@ res.status(201).json(created);
     }
   });
 
+  app.post("/api/comp-off-requests/:id/cancel", async (req, res) => {
+    try {
+      const user = req.user as any;
+      const userEmail = user?.email || user?.claims?.email;
+      if (!userEmail) return res.status(401).json({ error: "Not authenticated" });
+      const employee = await storage.getEmployeeByEmail(userEmail);
+      if (!employee) return res.status(403).json({ error: "Employee not found" });
+
+      const id = parseInt(req.params.id);
+      const compOff = await storage.getCompOffRequests();
+      const request = compOff.find(r => r.id === id);
+      if (!request) return res.status(404).json({ error: "Request not found" });
+      if (request.employeeId !== employee.id) return res.status(403).json({ error: "You can only cancel your own requests" });
+      if (request.status !== 'pending') return res.status(400).json({ error: "Only pending requests can be cancelled" });
+
+      const updated = await storage.updateCompOffRequest(id, { status: "cancelled" });
+      res.json(updated);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
   app.post("/api/comp-off-requests/:id/reject", async (req, res) => {
     try {
       const user = req.user as any;
@@ -3790,9 +4554,23 @@ res.status(201).json(created);
 
   // Payroll
   app.get(api.payroll.list.path, async (req, res) => {
-    const employeeId = req.query.employeeId ? Number(req.query.employeeId) : undefined;
+    const user = req.user as any;
+    const userEmail = user?.email || user?.claims?.email;
+    let employeeId = req.query.employeeId ? Number(req.query.employeeId) : undefined;
     const month = req.query.month as string | undefined;
     const year = req.query.year ? Number(req.query.year) : undefined;
+
+    if (userEmail) {
+      const currentEmp = await storage.getEmployeeByEmail(userEmail);
+      if (currentEmp) {
+        const roles = (currentEmp.accessRole || 'employee').split(',').map((r: string) => r.trim().toLowerCase());
+        const isPrivileged = roles.includes('admin') || roles.includes('hr') || roles.includes('hr_manager') || roles.includes('payroll_team');
+        if (!isPrivileged) {
+          employeeId = currentEmp.id;
+        }
+      }
+    }
+
     const list = await storage.getPayroll(employeeId, month, year);
     res.json(list);
   });
@@ -8857,6 +9635,7 @@ async function seedDatabase() {
 
   // Create leave types
   await storage.createLeaveType({ name: "Casual Leave", code: "CL", annualAllowance: 7, carryForward: false, isPaid: true });
+  await storage.createLeaveType({ name: "General Leave", code: "GL", annualAllowance: 6.5, carryForward: false, isPaid: true, description: "General Leave - bi-annually credited (3.25 days on Jan 1 & Jul 1), Consultant entity only" });
   await storage.createLeaveType({ name: "Sick Leave", code: "SL", annualAllowance: 7, carryForward: false, isPaid: true });
   await storage.createLeaveType({ name: "Earned Leave", code: "EL", annualAllowance: 18, carryForward: true, maxCarryForward: 30, isPaid: true });
   await storage.createLeaveType({ name: "Maternity Leave", code: "ML", annualAllowance: 180, carryForward: false, isPaid: true });

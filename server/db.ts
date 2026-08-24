@@ -14,6 +14,10 @@ if (!databaseUrl) {
 
 export const pool = new Pool({ 
   connectionString: databaseUrl,
-  ssl: process.env.AWS_DATABASE_URL ? { rejectUnauthorized: false } : undefined
+  ssl: process.env.AWS_DATABASE_URL ? { rejectUnauthorized: false } : undefined,
+  max: 15,
+  idleTimeoutMillis: 60000,
+  connectionTimeoutMillis: 10000,
+  keepAlive: true,
 });
 export const db = drizzle(pool, { schema });

@@ -168,8 +168,14 @@ export default function EditEmployee() {
   // value, so resolve any stored value to the matching employee's code for display.
   const resolveManagerCode = (val: string | number | null | undefined) => {
     if (val === null || val === undefined || val === "") return "none";
-    const s = String(val);
-    const match = employees?.find(e => e.employeeCode === s || String(e.id) === s);
+    const s = String(val).trim();
+    const match = employees?.find(e =>
+      e.employeeCode === s ||
+      String(e.id) === s ||
+      `${e.firstName} ${e.lastName || ''}`.trim().toLowerCase() === s.toLowerCase() ||
+      `${e.firstName} ${e.middleName || ''} ${e.lastName || ''}`.trim().replace(/\s+/g, ' ').toLowerCase() === s.toLowerCase() ||
+      e.email?.toLowerCase() === s.toLowerCase()
+    );
     return match?.employeeCode || "none";
   };
 
@@ -526,7 +532,6 @@ export default function EditEmployee() {
                   </Select>
                   <p className="text-xs text-muted-foreground">Required for Gurgaon employees to use remote/hybrid login</p>
                 </div>
-				
                 <div className="space-y-2">
                   <Label>Biometric Device ID</Label>
                   <Input value={formData.biometricDeviceId || ""} onChange={(e) => updateField("biometricDeviceId", e.target.value)} placeholder="e.g., 36 (ID from biometric device)" data-testid="input-biometricDeviceId" />
@@ -540,8 +545,8 @@ export default function EditEmployee() {
                       <SelectItem value="true">Yes (VP / Director / MD / CEO)</SelectItem>
                     </SelectContent>
                   </Select>
-                <div className="space-y-2">
                 </div>
+                <div className="space-y-2">
                   <Label>Comp-Off Eligible</Label>
                   <Select value={(formData as any).compOffEligible ? "true" : "false"} onValueChange={(v) => updateField("compOffEligible", v === "true")}>
                     <SelectTrigger data-testid="select-compOffEligible"><SelectValue placeholder="Select" /></SelectTrigger>

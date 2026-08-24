@@ -6,6 +6,8 @@ import { serveStatic } from "./static";
 import { createServer } from "http";
 import { setupAuth, registerAuthRoutes } from "./replit_integrations/auth";
 import { pool } from "./db";
+import { storage } from "./storage";
+import { sendNotificationEmail } from "./email";
 
 
 process.on('SIGHUP', () => {});
@@ -151,14 +153,15 @@ app.use((req, res, next) => {
         description TEXT
       );
       INSERT INTO leave_types (name, code, annual_allowance, carry_forward, max_carry_forward, is_paid, description)
-      VALUES
+      SELECT v.* FROM (VALUES
         ('Earned Leave', 'EL', 18, true, 30, true, 'Earned Leave - credited end of quarter, carry forward max 30 days'),
         ('Casual Leave', 'CL', 7, false, 0, true, 'Casual Leave - bi-annually credited'),
         ('Sick Leave', 'SL', 7, false, 0, true, 'Sick Leave - bi-annually credited, medical certificate required'),
         ('Bereavement Leave', 'BL', 2, false, 0, true, 'Bereavement Leave - applicable to spouse, children, parents and blood relation'),
         ('Paternity Leave', 'PL', 4, false, 0, true, 'Paternity Leave - yearly'),
         ('Comp Off', 'CO', 0, true, 0, true, 'Compensatory Off - as per applicability')
-      ON CONFLICT (code) DO NOTHING;
+      ) AS v(name, code, annual_allowance, carry_forward, max_carry_forward, is_paid, description)
+      WHERE NOT EXISTS (SELECT 1 FROM leave_types lt WHERE lt.code = v.code);
       CREATE TABLE IF NOT EXISTS holidays (
         id SERIAL PRIMARY KEY,
         name TEXT NOT NULL,
@@ -942,14 +945,10 @@ app.use((req, res, next) => {
       CREATE INDEX IF NOT EXISTS idx_on_duty_requests_status ON on_duty_requests(status);
       DO $$ BEGIN
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS location_permission TEXT DEFAULT 'office';
-		      DO $$ BEGIN
-        ALTER TABLE employees ADD COLUMN IF NOT EXISTS location_permission TEXT DEFAULT 'office';
       EXCEPTION WHEN OTHERS THEN NULL;
       END $$;
-+     DO $$ BEGIN
-+       ALTER TABLE employees ADD COLUMN IF NOT EXISTS deputation_checkin_allowed BOOLEAN DEFAULT false;
-+     EXCEPTION WHEN OTHERS THEN NULL;
-+     END $$;
+      DO $$ BEGIN
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS deputation_checkin_allowed BOOLEAN DEFAULT false;
       EXCEPTION WHEN OTHERS THEN NULL;
       END $$;
       DO $$ BEGIN
@@ -977,7 +976,15 @@ app.use((req, res, next) => {
       EXCEPTION WHEN OTHERS THEN NULL;
       END $$;
       DO $$ BEGIN
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS probation_reminder_sent_for DATE;
+      EXCEPTION WHEN OTHERS THEN NULL;
+      END $$;
+      DO $$ BEGIN
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS remote_login_authorized BOOLEAN DEFAULT false;
+      EXCEPTION WHEN OTHERS THEN NULL;
+      END $$;
+      DO $$ BEGIN
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS comp_off_eligible BOOLEAN DEFAULT false;
       EXCEPTION WHEN OTHERS THEN NULL;
       END $$;
       DO $$ BEGIN
@@ -1077,13 +1084,13 @@ app.use((req, res, next) => {
 
     await pool.query(`
       INSERT INTO entities (name, code, legal_name, address, phone, email, is_active)
-      VALUES ('FCTEnergy', 'FCTE', 'FCT TECNRGY PVT LTD', '123 Energy Park, Bangalore', '+91-80-12345678', 'info@fctenergy.com', true)
-      ON CONFLICT (code) DO NOTHING;
+      SELECT 'FCTEnergy', 'FCTE', 'FCT TECNRGY PVT LTD', '123 Energy Park, Bangalore', '+91-80-12345678', 'info@fctenergy.com', true
+      WHERE NOT EXISTS (SELECT 1 FROM entities WHERE code = 'FCTE');
     `);
     await pool.query(`
       INSERT INTO entities (name, code, is_active)
-      VALUES ('NonFCTEnergy', 'NFCTE', true)
-      ON CONFLICT (code) DO NOTHING;
+      SELECT 'NonFCTEnergy', 'NFCTE', true
+      WHERE NOT EXISTS (SELECT 1 FROM entities WHERE code = 'NFCTE');
     `);
 
     await pool.query(`
@@ -1105,6 +1112,8 @@ app.use((req, res, next) => {
     `);
 
     await pool.query(`ALTER TABLE announcements ADD COLUMN IF NOT EXISTS image_url TEXT`);
+
+    await pool.query(`ALTER TABLE attendance ADD COLUMN IF NOT EXISTS regularization_action_by TEXT`);
 
     await pool.query(`ALTER TABLE biometric_devices ADD COLUMN IF NOT EXISTS mac_address TEXT`);
     await pool.query(`ALTER TABLE biometric_devices ADD COLUMN IF NOT EXISTS subnet_mask TEXT`);
@@ -1142,6 +1151,29 @@ app.use((req, res, next) => {
       error TEXT,
       created_at TIMESTAMP DEFAULT NOW()
     )`);
+
+    await pool.query(`CREATE TABLE IF NOT EXISTS leave_credit_runs (
+      id SERIAL PRIMARY KEY,
+      credit_type TEXT NOT NULL,
+      period INTEGER NOT NULL,
+      year INTEGER NOT NULL,
+      run_by TEXT,
+      run_at TIMESTAMP DEFAULT NOW(),
+      UNIQUE (credit_type, period, year)
+    )`);
+
+    await pool.query(`ALTER TABLE leave_requests ADD COLUMN IF NOT EXISTS medical_certificate_file_name TEXT`);
+    await pool.query(`ALTER TABLE leave_requests ADD COLUMN IF NOT EXISTS medical_certificate_mime_type TEXT`);
+    await pool.query(`ALTER TABLE leave_requests ADD COLUMN IF NOT EXISTS medical_certificate_file_data TEXT`);
+    await pool.query(`ALTER TABLE leave_balances ADD COLUMN IF NOT EXISTS arrears NUMERIC DEFAULT 0`);
+
+    await pool.query(`ALTER TABLE leave_types ALTER COLUMN annual_allowance TYPE double precision`);
+    await pool.query(`
+      INSERT INTO leave_types (name, code, annual_allowance, carry_forward, max_carry_forward, is_paid, description)
+      SELECT 'General Leave', 'GL', 6.5, false, 0, true, 'General Leave - bi-annually credited (3.25 days on Jan 1 & Jul 1), Consultant entity only'
+      WHERE NOT EXISTS (SELECT 1 FROM leave_types WHERE code = 'GL')
+    `);
+    await pool.query(`UPDATE leave_types SET annual_allowance = 6.5 WHERE code = 'GL' AND annual_allowance <> 6.5`);
 
     log("Auto-migration: all tables verified");
   } catch (e: any) {
@@ -1354,4 +1386,86 @@ app.use((req, res, next) => {
 
   setTimeout(() => runBiometricAutoSync(), 15000);
   setInterval(() => runBiometricAutoSync(), 60 * 1000);
+
+  async function runProbationReminders() {
+    try {
+      const istOffset = 5.5 * 60 * 60 * 1000;
+      const istNow = new Date(Date.now() + istOffset);
+      const todayStr = istNow.toISOString().split('T')[0];
+      const windowEndStr = new Date(istNow.getTime() + 10 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+
+      // Employees on probation whose probation ends within the next 10 days and not yet reminded for that end date
+      const due = (await pool.query(
+        `SELECT id, employee_code, first_name, last_name, email, reporting_manager_id, probation_end_date
+           FROM employees
+          WHERE status = 'active'
+            AND LOWER(COALESCE(employment_status, '')) = 'probation'
+            AND probation_end_date IS NOT NULL
+            AND probation_end_date >= $1
+            AND probation_end_date <= $2
+            AND (probation_reminder_sent_for IS DISTINCT FROM probation_end_date)`,
+        [todayStr, windowEndStr]
+      )).rows;
+      if (due.length === 0) return;
+
+      const allEmp = (await pool.query(
+        `SELECT id, employee_code, first_name, last_name, email, access_role FROM employees WHERE status = 'active'`
+      )).rows;
+      const hrRecipients = allEmp.filter((e: any) => {
+        const roles = String(e.access_role || '').toLowerCase();
+        return roles.includes('hr'); // matches 'hr' and 'hr_manager'
+      });
+
+      for (const emp of due) {
+        const empName = `${emp.first_name} ${emp.last_name || ''}`.trim();
+        const endDateStr = emp.probation_end_date instanceof Date
+          ? emp.probation_end_date.toISOString().split('T')[0]
+          : String(emp.probation_end_date);
+
+        // Atomically claim this reminder so overlapping runs / multiple instances can't double-send.
+        const claim = await pool.query(
+          `UPDATE employees SET probation_reminder_sent_for = $1
+            WHERE id = $2 AND (probation_reminder_sent_for IS DISTINCT FROM $1)`,
+          [endDateStr, emp.id]
+        );
+        if (claim.rowCount === 0) continue; // already claimed by another run
+
+        const manager = allEmp.find((e: any) =>
+          e.employee_code === emp.reporting_manager_id || String(e.id) === String(emp.reporting_manager_id)
+        );
+
+        // HR + reporting manager + the employee (deduped by employee id)
+        const recipients = new Map<number, any>();
+        hrRecipients.forEach((h: any) => recipients.set(h.id, h));
+        if (manager) recipients.set(manager.id, manager);
+        recipients.set(emp.id, emp);
+
+        for (const [rid, r] of recipients) {
+          const isSelf = rid === emp.id;
+          const title = 'Probation Ending Soon';
+          const message = isSelf
+            ? `Your probation period ends on ${endDateStr}.`
+            : `${empName} (${emp.employee_code}) — probation period ends on ${endDateStr}. Please initiate the confirmation review.`;
+          try {
+            await (storage as any).createNotification({ employeeId: rid, title, message, type: 'probation_reminder' });
+          } catch (e: any) {
+            console.error(`[ProbationReminder] Notification failed for #${rid}:`, e?.message);
+          }
+          if (r.email) {
+            const body = isSelf
+              ? `<p>Dear ${empName},</p><p>This is a reminder that your probation period ends on <strong>${endDateStr}</strong>.</p>`
+              : `<p>Dear ${r.first_name || 'Team'},</p><p>The probation period of <strong>${empName}</strong> (${emp.employee_code}) ends on <strong>${endDateStr}</strong>.</p><p>Please initiate the confirmation review.</p>`;
+            sendNotificationEmail(r.email, 'Probation Ending Soon - FCT Energy', 'Probation Ending Soon', body).catch(() => {});
+          }
+        }
+
+        console.log(`[ProbationReminder] Sent for ${empName} (${emp.employee_code}), ends ${endDateStr}, ${recipients.size} recipient(s)`);
+      }
+    } catch (e: any) {
+      console.error('[ProbationReminder] Error:', e?.message);
+    }
+  }
+
+  setTimeout(() => runProbationReminders(), 20000);
+  setInterval(() => runProbationReminders(), 6 * 60 * 60 * 1000);
 })();

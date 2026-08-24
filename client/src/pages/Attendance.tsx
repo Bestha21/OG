@@ -1,5 +1,6 @@
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useEntity } from "@/lib/entityContext";
+import { useCurrentEmployee } from "@/hooks/use-employees";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -98,11 +99,12 @@ function getStatusBadge(status: string | null) {
 
 export default function AttendancePage() {
   const { user } = useAuth();
-  const { data: meData } = useQuery<{ accessRole: string; employeeId?: number; employeeFound: boolean }>({
-  queryKey: ["/api/me"],
-});
   const { toast } = useToast();
   const [calendarMonth, setCalendarMonth] = useState(new Date());
+
+  const { data: meData } = useQuery<{ accessRole: string; employeeId?: number; employeeFound: boolean }>({
+    queryKey: ["/api/me"],
+  });
 
   const urlParams = new URLSearchParams(window.location.search);
   const initialTab = urlParams.get('tab') || 'log';
@@ -159,9 +161,9 @@ export default function AttendancePage() {
     },
   });
 
-  const currentEmployee = employees?.find(e => e.email?.toLowerCase() === user?.email?.toLowerCase());
-  const canCheckInOut = !!currentEmployee && (/(gurgaon|gurugram)/i.test(currentEmployee.location || '') || !!(currentEmployee as any).remoteLoginAuthorized);
-  //const canCheckInOut = !!currentEmployee && (/(gurgaon|gurugram)/i.test(currentEmployee.location || '') || !!(currentEmployee as any).deputationCheckInAllowed);
+  const { data: selfEmployee } = useCurrentEmployee();
+  const currentEmployee = selfEmployee ?? employees?.find(e => e.email?.toLowerCase() === user?.email?.toLowerCase());
+  const canCheckInOut = !!currentEmployee && !!(currentEmployee as any).remoteLoginAuthorized;
   const todayDate = new Date().toISOString().split('T')[0];
   const todayLog = attendanceLogs?.find(l => 
     l.employeeId === currentEmployee?.id && l.date === todayDate
@@ -308,7 +310,6 @@ export default function AttendancePage() {
     onError: (err: Error) => toast({ title: "Error", description: err.message, variant: "destructive" }),
   });
 
-  //const userRoles = (currentEmployee?.accessRole || "employee").split(",").map((r: string) => r.trim());
   const userRoles = (meData?.accessRole || currentEmployee?.accessRole || "employee").split(",").map((r: string) => r.trim());
   const isAdminUser = userRoles.includes("admin");
   const isHrUser = userRoles.includes("hr") || userRoles.includes("hr_manager");
@@ -319,7 +320,9 @@ export default function AttendancePage() {
     return employees.some(e =>
       e.status === 'active' && (
         e.reportingManagerId === currentEmployee.employeeCode ||
-        e.hodId === currentEmployee.employeeCode
+        String(e.reportingManagerId) === String(currentEmployee.id) ||
+        e.hodId === currentEmployee.employeeCode ||
+        String(e.hodId) === String(currentEmployee.id)
       )
     );
   }, [currentEmployee, employees, isAdminUser, isHrUser]);
@@ -327,33 +330,39 @@ export default function AttendancePage() {
   const displayOT = overtimeRequests || [];
 
   const lateEarlyEmployees = useMemo(() => {
-  if (!cycleStats?.employeeCycleStats) return [];
-  let visibleIds: Set<number> | null = null;
-  if (!isAdminUser && !isHrUser) {
-    visibleIds = new Set<number>();
-    if (currentEmployee) {
-      visibleIds.add(currentEmployee.id); // always see self
-      if (employees) {
-        employees.forEach(e => {
-          if (
-            e.status === 'active' && (
-              e.reportingManagerId === currentEmployee.employeeCode ||
-              e.hodId === currentEmployee.employeeCode
-            )
-          ) {
-            visibleIds!.add(e.id);
-          }
-        });
+    if (!cycleStats?.employeeCycleStats) return [];
+
+    let visibleIds: Set<number> | null = null;
+    if (!isAdminUser && !isHrUser) {
+      visibleIds = new Set<number>();
+      if (currentEmployee) {
+        visibleIds.add(currentEmployee.id);
+        if (employees) {
+          employees.forEach(e => {
+            if (
+              e.status === 'active' && (
+                e.reportingManagerId === currentEmployee.employeeCode ||
+                e.hodId === currentEmployee.employeeCode
+              )
+            ) {
+              visibleIds!.add(e.id);
+            }
+          });
+        }
       }
     }
-  }
-  return Object.entries(cycleStats.employeeCycleStats)
-    .filter(([empId, stats]) => {
-      if (visibleIds && !visibleIds.has(Number(empId))) return false;
-      return stats.lateCount > 0 || stats.earlyCount > 0;
-    })
-    .sort(([_, a], [__, b]) => (b.lateCount + b.earlyCount) - (a.lateCount + a.earlyCount));
-}, [cycleStats, isAdminUser, isHrUser, currentEmployee, employees]);
+
+    return Object.entries(cycleStats.employeeCycleStats)
+      .filter(([empId, stats]) => {
+        if (visibleIds && !visibleIds.has(Number(empId))) return false;
+        return stats.lateCount > 0 || stats.earlyCount > 0;
+      })
+      .sort(([_, a], [__, b]) => (b.lateCount + b.earlyCount) - (a.lateCount + a.earlyCount));
+  }, [cycleStats, isAdminUser, isHrUser, currentEmployee, employees]);
+
+  const totalCycleLateEarly = useMemo(() =>
+    lateEarlyEmployees.reduce((sum, [, stats]) => sum + stats.lateCount + stats.earlyCount, 0),
+  [lateEarlyEmployees]);
 
   return (
     <div className="space-y-6">
@@ -400,7 +409,7 @@ export default function AttendancePage() {
             <div className="flex items-center justify-between">
               <div>
                 <p className="text-sm text-slate-500">Late/Early Instances</p>
-                <p className="text-2xl font-bold text-orange-600">{cycleStats?.lateToday || 0}</p>
+                <p className="text-2xl font-bold text-orange-600">{totalCycleLateEarly}</p>
                 <p className="text-xs text-slate-400 mt-1">Current cycle</p>
               </div>
               <Clock className="w-8 h-8 text-orange-500" />
@@ -444,6 +453,8 @@ export default function AttendancePage() {
             allHolidays={allHolidays || []}
             navigate={navigate}
             onSwitchTab={handleTabChange}
+            cycleStart={cycleStats?.cycleStart}
+            cycleEnd={cycleStats?.cycleEnd}
           />
         </TabsContent>
 
@@ -648,7 +659,7 @@ export default function AttendancePage() {
                           <td className="py-3 text-slate-700">
                             {log.workHours ? `${parseFloat(log.workHours).toFixed(1)}h` : '-'}
                           </td>
-                          <td className="py-3">{getStatusBadge(log.status)}</td>
+                          <td className="py-3">{log.status === 'regularized' || (log.regularizationStatus === 'approved' && log.status !== 'half_day') ? getStatusBadge('regularized') : getStatusBadge(log.status)}</td>
                           <td className="py-3 text-xs text-slate-600">{log.checkInLatitude || '-'}</td>
                           <td className="py-3 text-xs text-slate-600">{log.checkInLongitude || '-'}</td>
                           <td className="py-3 text-xs text-purple-700 max-w-[150px] truncate">{log.checkInLocation || '-'}</td>
@@ -1130,9 +1141,11 @@ interface AttendanceLogTabProps {
   allHolidays: { id: number; name: string; date: string; type: string }[];
   navigate: (to: string) => void;
   onSwitchTab: (tab: string) => void;
+  cycleStart?: string;
+  cycleEnd?: string;
 }
 
-function AttendanceLogTab({ currentEmployee, employees, isAdmin, shiftsData, allHolidays, navigate, onSwitchTab }: AttendanceLogTabProps) {
+function AttendanceLogTab({ currentEmployee, employees, isAdmin, shiftsData, allHolidays, navigate, onSwitchTab, cycleStart, cycleEnd }: AttendanceLogTabProps) {
   const [viewMode, setViewMode] = useState<"list" | "calendar">("list");
   const [logMonth, setLogMonth] = useState(new Date());
   const [selectedEmpId, setSelectedEmpId] = useState<number | null>(null);
@@ -1164,6 +1177,38 @@ function AttendanceLogTab({ currentEmployee, employees, isAdmin, shiftsData, all
       return resp.json();
     },
   });
+
+  const logCycleRange = useMemo(() => {
+    if (cycleStart && cycleEnd) {
+      return { startDate: cycleStart, endDate: cycleEnd };
+    }
+    const now = new Date();
+    let start: Date, end: Date;
+    if (now.getDate() >= 26) {
+      start = new Date(now.getFullYear(), now.getMonth(), 26);
+      end = new Date(now.getFullYear(), now.getMonth() + 1, 25);
+    } else {
+      start = new Date(now.getFullYear(), now.getMonth() - 1, 26);
+      end = new Date(now.getFullYear(), now.getMonth(), 25);
+    }
+    return { startDate: format(start, 'yyyy-MM-dd'), endDate: format(end, 'yyyy-MM-dd') };
+  }, [cycleStart, cycleEnd]);
+
+  const { data: cycleAttendance } = useQuery<AttendanceType[]>({
+    queryKey: ["/api/attendance", "log-cycle", logCycleRange.startDate, logCycleRange.endDate],
+    queryFn: async () => {
+      const resp = await fetch(`/api/attendance?startDate=${logCycleRange.startDate}&endDate=${logCycleRange.endDate}`);
+      if (!resp.ok) throw new Error("Failed to fetch attendance");
+      return resp.json();
+    },
+  });
+
+  const cycleLateEarly = useMemo(() => {
+    const logs = (cycleAttendance || []).filter(l => l.employeeId === viewingEmpId);
+    const late = logs.filter(l => l.status === 'late' || l.status === 'late_deducted').length;
+    const early = logs.filter(l => l.status === 'early_departure' || l.status === 'early_deducted').length;
+    return { late, early, total: late + early };
+  }, [cycleAttendance, viewingEmpId]);
 
   const { data: leaveRequests } = useQuery<any[]>({
     queryKey: ["/api/leaves"],
@@ -1234,10 +1279,28 @@ function AttendanceLogTab({ currentEmployee, employees, isAdmin, shiftsData, all
       let statusColor: string;
       let arrivalNote = '';
 
-      if (holiday) {
+      if ((holiday || wo) && log?.status === 'on_duty') {
+        // Approved OD on a holiday or weekly off — show On Duty
+        dayStatus = 'present';
+        statusLabel = 'On Duty (OD)';
+        statusColor = 'bg-sky-100 text-sky-700';
+        arrivalNote = 'On Duty';
+      } else if (holiday && log?.checkIn) {
+        // Worked on a holiday — show the actual punches (matches Att. Sheet 'WH').
+        dayStatus = 'present';
+        statusLabel = 'Worked Holiday (WH)';
+        statusColor = 'bg-emerald-100 text-emerald-700';
+        arrivalNote = 'Worked on Holiday';
+      } else if (holiday) {
         dayStatus = 'holiday';
         statusLabel = holiday.name;
         statusColor = 'bg-purple-100 text-purple-700';
+      } else if (wo && log?.checkIn) {
+        // Worked on a weekly off — show the actual punches (matches Att. Sheet 'WOW').
+        dayStatus = 'present';
+        statusLabel = 'Worked Weekend (WOW)';
+        statusColor = 'bg-emerald-100 text-emerald-700';
+        arrivalNote = 'Worked on Weekly Off';
       } else if (wo) {
         dayStatus = 'weeklyoff';
         statusLabel = dayOfWeek === 0 ? 'Sunday - Weekly Off' : '2nd/4th Sat - Weekly Off';
@@ -1259,16 +1322,21 @@ function AttendanceLogTab({ currentEmployee, employees, isAdmin, shiftsData, all
           statusColor = 'bg-blue-100 text-blue-700';
         }
       } else if (log) {
-        if (log.checkIn && !log.checkOut && !isToday && !isFuture) {
+        if (log.checkIn && !log.checkOut && !isToday && !isFuture && log.regularizationStatus !== 'approved' && log.status !== 'on_duty') {
           dayStatus = 'missedpunch';
           statusLabel = 'Missed Punch';
           statusColor = 'bg-red-100 text-red-700';
           arrivalNote = 'Missed Punch (LOP)';
-        } else if (log.status === 'regularized') {
+        } else if (log.status === 'regularized' || (log.regularizationStatus === 'approved' && log.status !== 'half_day')) {
           dayStatus = 'present';
           statusLabel = 'Present (Regularized)';
           statusColor = 'bg-teal-100 text-teal-700';
           arrivalNote = 'Regularized';
+        } else if (log.status === 'on_duty') {
+          dayStatus = 'present';
+          statusLabel = 'On Duty (OD)';
+          statusColor = 'bg-blue-100 text-blue-700';
+          arrivalNote = 'On Duty';
         } else if (log.status === 'present') {
           dayStatus = 'present';
           statusLabel = 'Present';
@@ -1295,6 +1363,30 @@ function AttendanceLogTab({ currentEmployee, employees, isAdmin, shiftsData, all
           statusLabel = 'Half Day';
           statusColor = 'bg-yellow-100 text-yellow-700';
           arrivalNote = 'Half Day';
+          if (log.checkIn && activeShift) {
+            const checkInTime = new Date(log.checkIn);
+            const [sh, sm] = activeShift.startTime.split(':').map(Number);
+            const shiftStart = new Date(checkInTime);
+            shiftStart.setHours(sh, sm, 0, 0);
+            const lateMs = checkInTime.getTime() - shiftStart.getTime();
+            if (lateMs > 0) {
+              const lateMins = Math.floor(lateMs / 60000);
+              const lateSecs = Math.floor((lateMs % 60000) / 1000);
+              arrivalNote = `${String(Math.floor(lateMins / 60)).padStart(1, '0')}:${String(lateMins % 60).padStart(2, '0')}:${String(lateSecs).padStart(2, '0')} late`;
+            }
+          }
+          if (arrivalNote === 'Half Day' && log.checkOut && activeShift) {
+            const co = new Date(log.checkOut);
+            const [eh, em] = activeShift.endTime.split(':').map(Number);
+            const shiftEnd = new Date(co);
+            shiftEnd.setHours(eh, em, 0, 0);
+            const earlyMs = shiftEnd.getTime() - co.getTime();
+            if (earlyMs > 0) {
+              const earlyMins = Math.floor(earlyMs / 60000);
+              const earlySecs = Math.floor((earlyMs % 60000) / 1000);
+              arrivalNote = `${String(Math.floor(earlyMins / 60)).padStart(1, '0')}:${String(earlyMins % 60).padStart(2, '0')}:${String(earlySecs).padStart(2, '0')} early`;
+            }
+          }
         } else if (log.status === 'full_day_deduction') {
           dayStatus = 'absent';
           statusLabel = 'Full Day Deduction (LOP)';
@@ -1304,9 +1396,24 @@ function AttendanceLogTab({ currentEmployee, employees, isAdmin, shiftsData, all
             : 'Under 4.5 hrs';
         } else if (log.status === 'early_departure' || log.status === 'early_deducted') {
           dayStatus = 'early';
-          statusLabel = 'Early';
-          statusColor = 'bg-orange-100 text-orange-700';
-          arrivalNote = 'Early Departure';
+          statusLabel = 'Present';
+          statusColor = 'bg-green-100 text-green-700';
+          if (log.checkOut && activeShift) {
+            const co = new Date(log.checkOut);
+            const [eh, em] = activeShift.endTime.split(':').map(Number);
+            const shiftEnd = new Date(co);
+            shiftEnd.setHours(eh, em, 0, 0);
+            const diffMs = shiftEnd.getTime() - co.getTime();
+            if (diffMs > 0) {
+              const diffMins = Math.floor(diffMs / 60000);
+              const diffSecs = Math.floor((diffMs % 60000) / 1000);
+              arrivalNote = `${String(Math.floor(diffMins / 60)).padStart(1, '0')}:${String(diffMins % 60).padStart(2, '0')}:${String(diffSecs).padStart(2, '0')} early`;
+            } else {
+              arrivalNote = 'Early Departure';
+            }
+          } else {
+            arrivalNote = 'Early Departure';
+          }
         } else {
           dayStatus = log.status || 'present';
           statusLabel = log.status?.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) || 'Present';
@@ -1369,7 +1476,7 @@ function AttendanceLogTab({ currentEmployee, employees, isAdmin, shiftsData, all
   const summary = useMemo(() => {
     let present = 0, absent = 0, leaves = 0, holidays = 0, weeklyOff = 0, halfDays = 0, late = 0, early = 0, missedPunch = 0, lateEarlyInstances = 0;
     dayData.forEach(d => {
-      if (d.dayStatus === 'present' || d.dayStatus === 'late') present++;
+      if (d.dayStatus === 'present' || d.dayStatus === 'late' || d.dayStatus === 'early') present++;
       else if (d.dayStatus === 'absent') absent++;
       else if (d.dayStatus === 'leave') leaves++;
       else if (d.dayStatus === 'holiday') holidays++;
@@ -1509,8 +1616,8 @@ function AttendanceLogTab({ currentEmployee, employees, isAdmin, shiftsData, all
           <p className="text-xs text-yellow-600">Half Days</p>
         </div>
         <div className="bg-orange-50 border border-orange-200 rounded-lg p-3 text-center">
-          <p className="text-2xl font-bold text-orange-700">{summary.lateEarlyInstances}</p>
-          <p className="text-xs text-orange-600">Late/Early Instances</p>
+          <p className="text-2xl font-bold text-orange-700">{cycleLateEarly.total}</p>
+          <p className="text-xs text-orange-600">Late/Early (Cycle)</p>
         </div>
         <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-center">
           <p className="text-2xl font-bold text-red-700">{summary.missedPunch}</p>
@@ -1549,7 +1656,7 @@ function AttendanceLogTab({ currentEmployee, employees, isAdmin, shiftsData, all
                 </thead>
                 <tbody>
                   {dayData.map((d) => {
-                    const isSpecialDay = d.dayStatus === 'holiday' || d.dayStatus === 'weeklyoff' || d.dayStatus === 'leave';
+                    const isSpecialDay = d.dayStatus === 'holiday' || d.dayStatus === 'weeklyoff' || (d.dayStatus === 'leave' && !d.log?.checkIn);
                     const rowBg = d.isToday ? 'bg-blue-50/50' : d.dayStatus === 'holiday' ? 'bg-purple-50/30' : d.dayStatus === 'weeklyoff' ? 'bg-slate-50/50' : d.dayStatus === 'leave' ? 'bg-blue-50/30' : '';
 
                     return (
@@ -1765,6 +1872,7 @@ function getCodeColor(code: string): string {
   if (code === 'A') return 'bg-red-100 text-red-700';
   if (code === 'LWP') return 'bg-red-50 text-red-600';
   if (code === 'PMS') return 'bg-orange-100 text-orange-700';
+  if (code === 'PR') return 'bg-teal-100 text-teal-700';
   if (code === 'HD(P)') return 'bg-yellow-100 text-yellow-700';
   if (code.includes('/HLWP')) return 'bg-orange-100 text-orange-700';
   if (code.startsWith('HD(')) return 'bg-blue-50 text-blue-700';
@@ -1774,6 +1882,7 @@ function getCodeColor(code: string): string {
 
 function AttendanceSheetTab({ isAdmin, currentEmployee, employees }: { isAdmin: boolean; currentEmployee?: Employee; employees: Employee[] }) {
   const now = new Date();
+  const { entities } = useEntity();
   const [sheetMonth, setSheetMonth] = useState(now.getMonth() + 1);
   const [sheetYear, setSheetYear] = useState(now.getFullYear());
   const [sheetSearch, setSheetSearch] = useState("");
@@ -1821,11 +1930,20 @@ function AttendanceSheetTab({ isAdmin, currentEmployee, employees }: { isAdmin: 
   const exportCSV = () => {
     if (!sheetData) return;
     const dates = sheetData.dates;
-    const headers = ["Emp Code", "Employee Name", "Dept", ...dates.map(d => format(new Date(d + 'T00:00:00'), 'dd')), "P", "A", "HD", "Lv", "H", "WO", "LWP"];
+    const empById = new Map(employees.map(e => [e.id, e]));
+    const entityMap = new Map(entities.map(en => [en.id, en.name]));
+    const entityName = (employeeId: number) => {
+      const e = empById.get(employeeId);
+      if (!e) return '';
+      return (e.entityId != null ? entityMap.get(e.entityId) : undefined) || e.entity || '';
+    };
+    const headers = ["Emp Code", "Employee Name", "Entity", "Dept", "Location", ...dates.map(d => format(new Date(d + 'T00:00:00'), 'dd')), "P", "A", "HD", "Lv", "H", "WO", "LWP"];
     const rows = filteredSheet.map(emp => [
       emp.employeeCode,
       emp.employeeName,
+      entityName(emp.employeeId),
       emp.department,
+      empById.get(emp.employeeId)?.location || '',
       ...dates.map(d => emp.dailyCodes[d] || '-'),
       emp.summary.present,
       emp.summary.absent,
@@ -1890,7 +2008,7 @@ function AttendanceSheetTab({ isAdmin, currentEmployee, employees }: { isAdmin: 
         {[
           { code: 'P', label: 'Present' }, { code: 'A', label: 'Absent' }, { code: 'H', label: 'Holiday' },
           { code: 'WH', label: 'Worked Holiday' }, { code: 'WO', label: 'Weekly Off' }, { code: 'WOW', label: 'Worked Weekend' },
-          { code: 'PMS', label: 'Missing Swipe' }, { code: 'HD(P)', label: 'Half Day' }, { code: 'LWP', label: 'Leave W/O Pay' },
+          { code: 'PMS', label: 'Missing Swipe' }, { code: 'PR', label: 'Present (Regularized)' }, { code: 'HD(P)', label: 'Half Day' }, { code: 'LWP', label: 'Leave W/O Pay' },
           { code: 'CL', label: 'Casual Leave' }, { code: 'SL', label: 'Sick Leave' }, { code: 'EL', label: 'Earned Leave' },
           { code: 'CO', label: 'Comp Off' },
         ].map(item => (
@@ -1976,9 +2094,41 @@ function RegularizationTab({ isAdmin, currentEmployee, attendanceLogs, employees
     queryKey: ["/api/attendance/pending-regularizations"],
   });
 
-      const myPmsEntries = attendanceLogs.filter(a => {
+  const { data: regHistory } = useQuery<Array<AttendanceType & { employeeName?: string; employeeCode?: string }>>({
+    queryKey: ["/api/attendance/regularization-history"],
+  });
+
+  const { data: leaveRequests } = useQuery<any[]>({
+    queryKey: ["/api/leaves"],
+  });
+
+  // PMS list needs a longer lookback than the current attendance cycle,
+  // otherwise short-hours days from earlier in the month/previous cycle disappear.
+  const pmsRange = useMemo(() => {
+    const end = new Date();
+    const start = new Date();
+    start.setDate(start.getDate() - 60);
+    return { startDate: format(start, 'yyyy-MM-dd'), endDate: format(end, 'yyyy-MM-dd') };
+  }, []);
+  const { data: pmsLogs } = useQuery<AttendanceType[]>({
+    queryKey: ["/api/attendance", "pms-range", pmsRange.startDate, pmsRange.endDate],
+    queryFn: async () => {
+      const resp = await fetch(`/api/attendance?startDate=${pmsRange.startDate}&endDate=${pmsRange.endDate}`);
+      if (!resp.ok) throw new Error("Failed to fetch attendance");
+      return resp.json();
+    },
+  });
+
+      const myPmsEntries = (pmsLogs ?? attendanceLogs).filter(a => {
     if (a.employeeId !== currentEmployee?.id) return false;
     if (a.regularizationStatus === 'approved') return false;
+    // Once a leave is approved for that date, no regularization is needed — hide the row.
+    const hasApprovedLeave = (leaveRequests || []).some(lr =>
+      lr.employeeId === currentEmployee?.id &&
+      lr.status === 'approved' &&
+      lr.startDate <= a.date && lr.endDate >= a.date
+    );
+    if (hasApprovedLeave) return false;
     // Always show rows that have a pending, rejected, or cancelled request — even if status is 'present'.
     const hasOpenRequest = a.regularizationStatus === 'pending' 
       || a.regularizationStatus === 'rejected' 
@@ -1997,6 +2147,7 @@ function RegularizationTab({ isAdmin, currentEmployee, attendanceLogs, employees
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/attendance"] });
       queryClient.invalidateQueries({ queryKey: ["/api/attendance/pending-regularizations"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/attendance/regularization-history"] });
       toast({ title: "Regularization cancelled" });
     },
     onError: (err: Error) => {
@@ -2008,8 +2159,20 @@ function RegularizationTab({ isAdmin, currentEmployee, attendanceLogs, employees
   const [absentReason, setAbsentReason] = useState("");
   const [regType, setRegType] = useState<"absent_day" | "late_login">("absent_day");
 
+  // Fetch the attendance record for the exact picked date so regularization
+  // works for dates outside the current attendance cycle (e.g. previous month).
+  const { data: pickedDateLogs } = useQuery<AttendanceType[]>({
+    queryKey: ["/api/attendance", "regularize-date", absentDate],
+    queryFn: async () => {
+      const resp = await fetch(`/api/attendance?startDate=${absentDate}&endDate=${absentDate}`);
+      if (!resp.ok) throw new Error("Failed to fetch attendance");
+      return resp.json();
+    },
+    enabled: !!absentDate,
+  });
+
   const selectedDateLog = absentDate
-    ? attendanceLogs.find(a => a.employeeId === currentEmployee?.id && a.date === absentDate)
+    ? ((pickedDateLogs ?? attendanceLogs).find(a => a.employeeId === currentEmployee?.id && a.date === absentDate) || null)
     : null;
 
   const selectedCheckInDisplay = selectedDateLog?.checkIn
@@ -2037,6 +2200,7 @@ function RegularizationTab({ isAdmin, currentEmployee, attendanceLogs, employees
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/attendance"] });
       queryClient.invalidateQueries({ queryKey: ["/api/attendance/pending-regularizations"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/attendance/regularization-history"] });
       toast({ title: regType === "late_login" ? "Late login regularization submitted" : "Regularization submitted for absent day" });
       setAbsentDate("");
       setAbsentReason("");
@@ -2054,6 +2218,7 @@ function RegularizationTab({ isAdmin, currentEmployee, attendanceLogs, employees
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/attendance"] });
       queryClient.invalidateQueries({ queryKey: ["/api/attendance/pending-regularizations"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/attendance/regularization-history"] });
       toast({ title: "Regularization request submitted" });
       setRegReason("");
       setSelectedAttId(null);
@@ -2070,6 +2235,7 @@ function RegularizationTab({ isAdmin, currentEmployee, attendanceLogs, employees
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/attendance"] });
       queryClient.invalidateQueries({ queryKey: ["/api/attendance/pending-regularizations"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/attendance/regularization-history"] });
       toast({ title: "Regularization updated" });
     },
     onError: (err: Error) => {
@@ -2197,7 +2363,7 @@ function RegularizationTab({ isAdmin, currentEmployee, attendanceLogs, employees
               </div>
               <div>
                 <label className="text-xs text-muted-foreground block mb-1">Date</label>
-                <Input type="date" value={absentDate} onChange={e => setAbsentDate(e.target.value)} className="h-8 text-sm w-44" data-testid="input-absent-date" />
+                <Input type="date" max={format(new Date(), 'yyyy-MM-dd')} value={absentDate} onChange={e => setAbsentDate(e.target.value)} className="h-8 text-sm w-44" data-testid="input-absent-date" />
               </div>
               {regType === "late_login" && absentDate && (
                 <div>
@@ -2254,6 +2420,7 @@ function RegularizationTab({ isAdmin, currentEmployee, attendanceLogs, employees
             ) : !pendingRegs || pendingRegs.length === 0 ? (
               <p className="text-sm text-muted-foreground">No pending requests.</p>
             ) : (
+              <div className="max-h-80 overflow-y-auto">
               <Table>
                 <TableHeader>
                   <TableRow>
@@ -2265,7 +2432,7 @@ function RegularizationTab({ isAdmin, currentEmployee, attendanceLogs, employees
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {pendingRegs.map(entry => (
+                  {[...(pendingRegs || [])].filter(entry => entry.employeeId !== currentEmployee?.id).sort((a, b) => (b.date || '').localeCompare(a.date || '')).map(entry => (
                     <TableRow key={entry.id}>
                       <TableCell>
                         <div className="text-sm font-medium">{entry.employeeName}</div>
@@ -2273,7 +2440,7 @@ function RegularizationTab({ isAdmin, currentEmployee, attendanceLogs, employees
                       </TableCell>
                       <TableCell className="text-sm">{entry.date}</TableCell>
                       <TableCell className="text-sm">{entry.checkIn ? format(new Date(entry.checkIn), 'hh:mm a') : '-'}</TableCell>
-                      <TableCell className="text-sm max-w-[200px] truncate">{entry.regularizationReason}</TableCell>
+                      <TableCell className="text-sm max-w-[240px]"><span className="block whitespace-normal break-words line-clamp-4">{entry.regularizationReason}</span></TableCell>
                       <TableCell>
                         <div className="flex gap-1">
                           <Button size="sm" className="h-7 text-xs" disabled={approveRegMutation.isPending}
@@ -2290,10 +2457,12 @@ function RegularizationTab({ isAdmin, currentEmployee, attendanceLogs, employees
                   ))}
                 </TableBody>
               </Table>
+            </div>
             )}
           </CardContent>
         </Card>
       )}
+
       {isPrivileged && (() => {
         const teamIds = isAdmin
           ? null
@@ -2301,18 +2470,35 @@ function RegularizationTab({ isAdmin, currentEmployee, attendanceLogs, employees
               e.reportingManagerId === currentEmployee?.employeeCode ||
               e.hodId === currentEmployee?.employeeCode
             ).map(e => e.id));
-        const allRegHistory = attendanceLogs
-          .filter(a => a.employeeId !== currentEmployee?.id && !!a.regularizationStatus && (teamIds === null || teamIds.has(a.employeeId)))
-          .sort((a, b) => b.date.localeCompare(a.date));
+        const allRegHistory = (regHistory || [])
+          .filter(a => a.employeeId !== currentEmployee?.id && (teamIds === null || teamIds.has(a.employeeId)))
+          .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
         if (allRegHistory.length === 0) return null;
         const empMap = Object.fromEntries(employees.map(e => [e.id, e]));
         return (
           <Card>
             <CardHeader>
-              <CardTitle className="text-base">All Employees Regularization History</CardTitle>
-              <p className="text-xs text-muted-foreground">Regularization requests from all reportees / employees you manage.</p>
+              <div className="flex items-center justify-between">
+                <div>
+                  <CardTitle className="text-base">All Employees Regularization History</CardTitle>
+                  <p className="text-xs text-muted-foreground">Regularization requests from all reportees / employees you manage.</p>
+                </div>
+                <Button size="sm" variant="outline" className="h-8 text-xs gap-1 shrink-0" onClick={() => {
+                  const headers = ['Employee', 'Code', 'Date', 'Check In', 'Check Out', 'Hours', 'Reason', 'Status', 'Action By'];
+                  const rows = allRegHistory.map(e => {
+                    const emp = empMap[e.employeeId];
+                    const code = (e as any).regularizationActionBy;
+                    const actor = code ? employees.find(x => x.employeeCode === code) : undefined;
+                    const actionBy = code ? (actor ? `${actor.firstName || ''} ${actor.lastName || ''}`.trim() : code) : '';
+                    return [`${emp?.firstName || ''} ${emp?.lastName || ''}`.trim(), emp?.employeeCode || '', e.date || '', e.checkIn ? format(new Date(e.checkIn), 'hh:mm a') : '', e.checkOut ? format(new Date(e.checkOut), 'hh:mm a') : '', e.workHours ? parseFloat(String(e.workHours)).toFixed(2) : '', e.regularizationReason || '', e.regularizationStatus || '', actionBy];
+                  });
+                  const csv = [headers, ...rows].map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
+                  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'regularization_all_employees.csv'; a.click();
+                }}><Download className="w-3 h-3" /> Export CSV</Button>
+              </div>
             </CardHeader>
             <CardContent>
+              <div className="max-h-80 overflow-y-auto">
               <Table>
                 <TableHeader>
                   <TableRow>
@@ -2323,6 +2509,7 @@ function RegularizationTab({ isAdmin, currentEmployee, attendanceLogs, employees
                     <TableHead>Hours</TableHead>
                     <TableHead>Reason</TableHead>
                     <TableHead>Status</TableHead>
+                    <TableHead>Action By</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -2338,34 +2525,57 @@ function RegularizationTab({ isAdmin, currentEmployee, attendanceLogs, employees
                         <TableCell className="text-sm">{entry.checkIn ? format(new Date(entry.checkIn), 'hh:mm a') : '-'}</TableCell>
                         <TableCell className="text-sm">{entry.checkOut ? format(new Date(entry.checkOut), 'hh:mm a') : '-'}</TableCell>
                         <TableCell className="text-sm">{entry.workHours ? parseFloat(String(entry.workHours)).toFixed(2) + ' hrs' : '-'}</TableCell>
-                        <TableCell className="text-sm max-w-[180px] truncate" title={entry.regularizationReason || ''}>{entry.regularizationReason || '-'}</TableCell>
+                        <TableCell className="text-sm max-w-[240px]" title={entry.regularizationReason || ''}><span className="block whitespace-normal break-words line-clamp-4">{entry.regularizationReason || '-'}</span></TableCell>
                         <TableCell>
                           {entry.regularizationStatus === 'approved' ? <Badge className="bg-green-100 text-green-700">Approved</Badge>
                           : entry.regularizationStatus === 'pending' ? <Badge className="bg-yellow-100 text-yellow-700">Pending</Badge>
                           : entry.regularizationStatus === 'rejected' ? <Badge className="bg-red-100 text-red-700">Rejected</Badge>
                           : <Badge className="bg-slate-200 text-slate-600">Cancelled</Badge>}
                         </TableCell>
+                        <TableCell className="text-sm whitespace-nowrap">
+                          {(entry as any).regularizationActionBy
+                            ? (`${(employees.find(e => e.employeeCode === (entry as any).regularizationActionBy)?.firstName || (entry as any).regularizationActionBy)} ${(employees.find(e => e.employeeCode === (entry as any).regularizationActionBy)?.lastName || '')}`.trim())
+                            : '-'}
+                        </TableCell>
                       </TableRow>
                     );
                   })}
                 </TableBody>
               </Table>
+              </div>
             </CardContent>
           </Card>
         );
       })()}
+
       {currentEmployee && (() => {
-        const myRegHistory = attendanceLogs
-          .filter(a => a.employeeId === currentEmployee.id && !!a.regularizationStatus)
-          .sort((a, b) => b.date.localeCompare(a.date));
+        const myRegHistory = (regHistory || [])
+          .filter(a => a.employeeId === currentEmployee.id)
+          .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
         if (myRegHistory.length === 0) return null;
         return (
           <Card>
             <CardHeader>
-              <CardTitle className="text-base">My Regularization History</CardTitle>
-              <p className="text-xs text-muted-foreground">All your regularization requests — pending, approved, rejected or cancelled.</p>
+              <div className="flex items-center justify-between">
+                <div>
+                  <CardTitle className="text-base">My Regularization History</CardTitle>
+                  <p className="text-xs text-muted-foreground">All your regularization requests — pending, approved, rejected or cancelled.</p>
+                </div>
+                <Button size="sm" variant="outline" className="h-8 text-xs gap-1 shrink-0" onClick={() => {
+                  const headers = ['Date', 'Check In', 'Check Out', 'Hours', 'Reason', 'Status', 'Action By'];
+                  const rows = myRegHistory.map(e => {
+                    const code = (e as any).regularizationActionBy;
+                    const actor = code ? employees.find(x => x.employeeCode === code) : undefined;
+                    const actionBy = code ? (actor ? `${actor.firstName || ''} ${actor.lastName || ''}`.trim() : code) : '';
+                    return [e.date || '', e.checkIn ? format(new Date(e.checkIn), 'hh:mm a') : '', e.checkOut ? format(new Date(e.checkOut), 'hh:mm a') : '', e.workHours ? parseFloat(String(e.workHours)).toFixed(2) : '', e.regularizationReason || '', e.regularizationStatus || '', actionBy];
+                  });
+                  const csv = [headers, ...rows].map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
+                  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'my_regularization_history.csv'; a.click();
+                }}><Download className="w-3 h-3" /> Export CSV</Button>
+              </div>
             </CardHeader>
             <CardContent>
+              <div className="max-h-80 overflow-y-auto">
               <Table>
                 <TableHeader>
                   <TableRow>
@@ -2375,6 +2585,7 @@ function RegularizationTab({ isAdmin, currentEmployee, attendanceLogs, employees
                     <TableHead>Hours</TableHead>
                     <TableHead>Reason</TableHead>
                     <TableHead>Status</TableHead>
+                    <TableHead>Action By</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -2384,9 +2595,7 @@ function RegularizationTab({ isAdmin, currentEmployee, attendanceLogs, employees
                       <TableCell className="text-sm">{entry.checkIn ? format(new Date(entry.checkIn), 'hh:mm a') : '-'}</TableCell>
                       <TableCell className="text-sm">{entry.checkOut ? format(new Date(entry.checkOut), 'hh:mm a') : '-'}</TableCell>
                       <TableCell className="text-sm">{entry.workHours ? parseFloat(String(entry.workHours)).toFixed(2) + ' hrs' : '-'}</TableCell>
-                      <TableCell className="text-sm max-w-[200px] truncate" title={entry.regularizationReason || ''}>
-                        {entry.regularizationReason || '-'}
-                      </TableCell>
+                      <TableCell className="text-sm max-w-[240px]" title={entry.regularizationReason || ''}><span className="block whitespace-normal break-words line-clamp-4">{entry.regularizationReason || '-'}</span></TableCell>
                       <TableCell>
                         {entry.regularizationStatus === 'approved' ? (
                           <Badge className="bg-green-100 text-green-700">Approved</Badge>
@@ -2398,10 +2607,19 @@ function RegularizationTab({ isAdmin, currentEmployee, attendanceLogs, employees
                           <Badge className="bg-slate-200 text-slate-600">Cancelled</Badge>
                         ) : null}
                       </TableCell>
+                      <TableCell className="text-sm whitespace-nowrap">
+                        {(() => {
+                          const code = (entry as any).regularizationActionBy;
+                          if (!code) return '-';
+                          const actor = employees.find(e => e.employeeCode === code);
+                          return actor ? `${actor.firstName || ''} ${actor.lastName || ''}`.trim() : code;
+                        })()}
+                      </TableCell>
                     </TableRow>
                   ))}
                 </TableBody>
               </Table>
+              </div>
             </CardContent>
           </Card>
         );
@@ -2409,6 +2627,7 @@ function RegularizationTab({ isAdmin, currentEmployee, attendanceLogs, employees
     </div>
   );
 }
+
 function OnDutyTab({ isAdmin, currentEmployee, isPrivileged, employees }: { isAdmin: boolean; currentEmployee: Employee | undefined; isPrivileged: boolean; employees: Employee[] }) {
   const { toast } = useToast();
   const [showForm, setShowForm] = useState(false);
@@ -2437,12 +2656,16 @@ function OnDutyTab({ isAdmin, currentEmployee, isPrivileged, employees }: { isAd
   });
 
   const cancelOdMutation = useMutation({
-    mutationFn: async (id) => apiRequest("PATCH", `/api/on-duty-requests/${id}/cancel`, {}),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["/api/on-duty-requests"] });
+    mutationFn: async (id: number) => apiRequest("PATCH", `/api/on-duty-requests/${id}/cancel`, {}),
+    onSuccess: (_, id) => {
+      queryClient.setQueryData(["/api/on-duty-requests"], (old: any) =>
+        Array.isArray(old)
+          ? old.map(r => r.id === id ? { ...r, status: 'cancelled', level1Status: 'cancelled', level2Status: 'cancelled' } : r)
+          : old
+      );
       toast({ title: "OD request cancelled" });
     },
-    onError: (err) => toast({ title: "Failed to cancel", description: err.message, variant: "destructive" }),
+    onError: (err: Error) => toast({ title: "Failed to cancel", description: err.message, variant: "destructive" }),
   });
 
   const level1Mutation = useMutation({
@@ -2465,9 +2688,44 @@ function OnDutyTab({ isAdmin, currentEmployee, isPrivileged, employees }: { isAd
     onError: (err: Error) => toast({ title: "Failed", description: err.message, variant: "destructive" }),
   });
 
-  const myRequests = odRequests?.filter(r => r.employeeId === currentEmployee?.id) || [];
-  const pendingLevel1 = odRequests?.filter(r => r.level1Status === 'pending' && r.employeeId !== currentEmployee?.id) || [];
-  const pendingLevel2 = odRequests?.filter(r => r.level1Status === 'approved' && r.level2Status === 'pending' && r.employeeId !== currentEmployee?.id) || [];
+  const sortByDate = (a: any, b: any) => (b.date || b.createdAt || '').localeCompare(a.date || a.createdAt || '');
+  const myRequests = (odRequests?.filter(r => r.employeeId === currentEmployee?.id) || []).sort(sortByDate);
+  const pendingLevel1 = (odRequests?.filter(r => r.level1Status === 'pending' && r.employeeId !== currentEmployee?.id) || []).sort(sortByDate);
+  const pendingLevel2 = (odRequests?.filter(r => r.level1Status === 'approved' && r.level2Status === 'pending' && r.employeeId !== currentEmployee?.id) || []).sort(sortByDate);
+
+  const findEmpByCodeOrId = (ref: any) => (ref === null || ref === undefined || ref === '')
+    ? undefined
+    : employees.find(e => e.employeeCode === ref || String(e.id) === String(ref));
+  const empName = (emp: Employee | undefined) => emp ? `${emp.firstName} ${emp.lastName || ''}`.trim() : '';
+  const getL1Approver = (r: any) => {
+    const reqEmp = employees.find(e => e.id === r.employeeId);
+    return reqEmp ? findEmpByCodeOrId(reqEmp.reportingManagerId) : undefined;
+  };
+  const getL2Approvers = (r: any) => {
+    const reqEmp = employees.find(e => e.id === r.employeeId);
+    if (!reqEmp) return [] as Employee[];
+    const approvers: Employee[] = [];
+    const l1 = findEmpByCodeOrId(reqEmp.reportingManagerId);
+    const l2 = l1 ? findEmpByCodeOrId(l1.reportingManagerId) : undefined;
+    if (l2) approvers.push(l2);
+    const hod = findEmpByCodeOrId(reqEmp.hodId);
+    if (hod && !approvers.some(a => a.id === hod.id)) approvers.push(hod);
+    return approvers;
+  };
+  const isCurrentL1Approver = (r: any) => {
+    if (isAdmin) return true;
+    const a = getL1Approver(r);
+    return !!a && a.id === currentEmployee?.id;
+  };
+  const isCurrentL2Approver = (r: any) => {
+    if (isAdmin) return true;
+    return getL2Approvers(r).some(a => a.id === currentEmployee?.id);
+  };
+  const l1ApproverLabel = (r: any) => empName(getL1Approver(r)) || '-';
+  const l2ApproverLabel = (r: any) => {
+    const names = getL2Approvers(r).map(empName).filter(Boolean);
+    return names.length ? names.join(' / ') : '-';
+  };
 
   return (
     <div className="space-y-6">
@@ -2545,10 +2803,28 @@ function OnDutyTab({ isAdmin, currentEmployee, isPrivileged, employees }: { isAd
           )}
 
           <div className="space-y-2">
-            <h3 className="text-sm font-medium">My OD Requests</h3>
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-medium">My OD Requests</h3>
+              {myRequests.length > 0 && (
+                <Button size="sm" variant="outline" className="h-7 text-xs gap-1" onClick={() => {
+                  const headers = ['Date', 'Type', 'Location', 'Reason', 'L1 Status', 'L1 By', 'L2 Status', 'L2 By', 'Status'];
+                  const rows = myRequests.map((r: any) => [
+                    r.date || '', (r.odType || 'full_day').replace('_', ' '), r.location || '', r.reason || '',
+                    r.level1Status || '',
+                    (r.level1Status === 'approved' || r.level1Status === 'rejected') ? (empName(findEmpByCodeOrId(r.level1ApprovedBy)) || r.level1ApprovedBy || '') : `Awaiting ${l1ApproverLabel(r)}`,
+                    r.level2Status || '',
+                    (r.level2Status === 'approved' || r.level2Status === 'rejected') ? (empName(findEmpByCodeOrId(r.level2ApprovedBy)) || r.level2ApprovedBy || '') : (r.level1Status === 'approved' ? `Awaiting ${l2ApproverLabel(r)}` : ''),
+                    r.status || ''
+                  ]);
+                  const csv = [headers, ...rows].map(r => r.map((v: any) => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
+                  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'my_od_requests.csv'; a.click();
+                }}><Download className="w-3 h-3" /> Export CSV</Button>
+              )}
+            </div>
             {myRequests.length === 0 ? (
               <p className="text-sm text-muted-foreground">No OD requests found.</p>
             ) : (
+              <div className="max-h-72 overflow-y-auto">
               <Table>
                 <TableHeader>
                   <TableRow>
@@ -2568,16 +2844,26 @@ function OnDutyTab({ isAdmin, currentEmployee, isPrivileged, employees }: { isAd
                       <TableCell className="text-sm">{r.date}</TableCell>
                       <TableCell className="text-sm capitalize">{(r.odType || 'full_day').replace('_', ' ')}</TableCell>
                       <TableCell className="text-sm">{r.location || '-'}</TableCell>
-                      <TableCell className="text-sm max-w-[200px] truncate">{r.reason}</TableCell>
+                      <TableCell className="text-sm max-w-[240px]"><span className="block whitespace-normal break-words line-clamp-4">{r.reason}</span></TableCell>
                       <TableCell>
                         <Badge className={r.level1Status === 'approved' ? 'bg-green-100 text-green-700' : r.level1Status === 'rejected' ? 'bg-red-100 text-red-700' : 'bg-yellow-100 text-yellow-700'}>
                           {r.level1Status === 'approved' ? 'Approved' : r.level1Status === 'rejected' ? 'Rejected' : 'Pending'}
                         </Badge>
+                        <p className="text-[10px] text-muted-foreground mt-0.5 whitespace-nowrap">
+                          {(r.level1Status === 'approved' || r.level1Status === 'rejected')
+                            ? `by ${empName(findEmpByCodeOrId(r.level1ApprovedBy)) || r.level1ApprovedBy || '-'}`
+                            : `Awaiting ${l1ApproverLabel(r)}`}
+                        </p>
                       </TableCell>
                       <TableCell>
                         <Badge className={r.level2Status === 'approved' ? 'bg-green-100 text-green-700' : r.level2Status === 'rejected' ? 'bg-red-100 text-red-700' : 'bg-yellow-100 text-yellow-700'}>
                           {r.level2Status === 'approved' ? 'Approved' : r.level2Status === 'rejected' ? 'Rejected' : 'Pending'}
                         </Badge>
+                        <p className="text-[10px] text-muted-foreground mt-0.5 whitespace-nowrap">
+                          {(r.level2Status === 'approved' || r.level2Status === 'rejected')
+                            ? `by ${empName(findEmpByCodeOrId(r.level2ApprovedBy)) || r.level2ApprovedBy || '-'}`
+                            : r.level1Status === 'approved' ? `Awaiting ${l2ApproverLabel(r)}` : '-'}
+                        </p>
                       </TableCell>
                       <TableCell>
                         <Badge className={r.status === 'approved' ? 'bg-green-100 text-green-700' : r.status === 'rejected' ? 'bg-red-100 text-red-700' : r.status === 'cancelled' ? 'bg-slate-100 text-slate-700' : 'bg-yellow-100 text-yellow-700'}>
@@ -2585,17 +2871,21 @@ function OnDutyTab({ isAdmin, currentEmployee, isPrivileged, employees }: { isAd
                         </Badge>
                       </TableCell>
                       <TableCell>
-                        {r.status === 'pending' && (
-                          <button style={{fontSize:'12px',padding:'2px 8px',border:'1px solid #fca5a5',borderRadius:'4px',color:'#dc2626',background:'white',cursor:'pointer'}}
-                            onClick={() => { if (confirm('Cancel this OD request?')) cancelOdMutation.mutate(r.id); }}>
-                            Cancel
-                          </button>
+                        {!['approved', 'rejected', 'cancelled'].includes(r.status || '') && (
+                          <Button size="sm" variant="outline"
+                            className="text-red-600 border-red-300 hover:bg-red-50 h-7 px-2 text-xs"
+                            onClick={() => { if (confirm("Cancel this OD request?")) cancelOdMutation.mutate(r.id); }}
+                            disabled={cancelOdMutation.isPending}
+                            data-testid={`button-cancel-od-${r.id}`}>
+                            <XCircle className="w-3 h-3 mr-1" /> Cancel
+                          </Button>
                         )}
                       </TableCell>
                     </TableRow>
                   ))}
                 </TableBody>
               </Table>
+              </div>
             )}
           </div>
         </CardContent>
@@ -2609,6 +2899,7 @@ function OnDutyTab({ isAdmin, currentEmployee, isPrivileged, employees }: { isAd
             </CardTitle>
           </CardHeader>
           <CardContent>
+            <div className="max-h-80 overflow-y-auto">
             <Table>
               <TableHeader>
                 <TableRow>
@@ -2617,6 +2908,7 @@ function OnDutyTab({ isAdmin, currentEmployee, isPrivileged, employees }: { isAd
                   <TableHead>Type</TableHead>
                   <TableHead>Location</TableHead>
                   <TableHead>Reason</TableHead>
+                  <TableHead>Approver</TableHead>
                   <TableHead>Action</TableHead>
                 </TableRow>
               </TableHeader>
@@ -2630,23 +2922,29 @@ function OnDutyTab({ isAdmin, currentEmployee, isPrivileged, employees }: { isAd
                     <TableCell className="text-sm">{r.date}</TableCell>
                     <TableCell className="text-sm capitalize">{(r.odType || 'full_day').replace('_', ' ')}</TableCell>
                     <TableCell className="text-sm">{r.location || '-'}</TableCell>
-                    <TableCell className="text-sm max-w-[150px] truncate">{r.reason}</TableCell>
+                    <TableCell className="text-sm max-w-[220px]"><span className="block whitespace-normal break-words line-clamp-4">{r.reason}</span></TableCell>
+                    <TableCell className="text-sm">{l1ApproverLabel(r)}</TableCell>
                     <TableCell>
-                      <div className="flex gap-1">
-                        <Button size="sm" className="h-7 text-xs" disabled={level1Mutation.isPending}
-                          onClick={() => level1Mutation.mutate({ id: r.id, status: 'approved' })}
-                          data-testid={`button-approve-l1-${r.id}`}
-                        ><CheckCircle className="w-3 h-3 mr-1" />Approve</Button>
-                        <Button size="sm" variant="destructive" className="h-7 text-xs" disabled={level1Mutation.isPending}
-                          onClick={() => level1Mutation.mutate({ id: r.id, status: 'rejected' })}
-                          data-testid={`button-reject-l1-${r.id}`}
-                        ><XCircle className="w-3 h-3 mr-1" />Reject</Button>
-                      </div>
+                      {isCurrentL1Approver(r) ? (
+                        <div className="flex gap-1">
+                          <Button size="sm" className="h-7 text-xs" disabled={level1Mutation.isPending}
+                            onClick={() => level1Mutation.mutate({ id: r.id, status: 'approved' })}
+                            data-testid={`button-approve-l1-${r.id}`}
+                          ><CheckCircle className="w-3 h-3 mr-1" />Approve</Button>
+                          <Button size="sm" variant="destructive" className="h-7 text-xs" disabled={level1Mutation.isPending}
+                            onClick={() => level1Mutation.mutate({ id: r.id, status: 'rejected' })}
+                            data-testid={`button-reject-l1-${r.id}`}
+                          ><XCircle className="w-3 h-3 mr-1" />Reject</Button>
+                        </div>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">Awaiting {l1ApproverLabel(r)}</span>
+                      )}
                     </TableCell>
                   </TableRow>
                 ))}
               </TableBody>
             </Table>
+          </div>
           </CardContent>
         </Card>
       )}
@@ -2659,6 +2957,7 @@ function OnDutyTab({ isAdmin, currentEmployee, isPrivileged, employees }: { isAd
             </CardTitle>
           </CardHeader>
           <CardContent>
+            <div className="max-h-80 overflow-y-auto">
             <Table>
               <TableHeader>
                 <TableRow>
@@ -2668,6 +2967,7 @@ function OnDutyTab({ isAdmin, currentEmployee, isPrivileged, employees }: { isAd
                   <TableHead>Location</TableHead>
                   <TableHead>Reason</TableHead>
                   <TableHead>L1 Approved By</TableHead>
+                  <TableHead>L2 Approver</TableHead>
                   <TableHead>Action</TableHead>
                 </TableRow>
               </TableHeader>
@@ -2681,24 +2981,30 @@ function OnDutyTab({ isAdmin, currentEmployee, isPrivileged, employees }: { isAd
                     <TableCell className="text-sm">{r.date}</TableCell>
                     <TableCell className="text-sm capitalize">{(r.odType || 'full_day').replace('_', ' ')}</TableCell>
                     <TableCell className="text-sm">{r.location || '-'}</TableCell>
-                    <TableCell className="text-sm max-w-[150px] truncate">{r.reason}</TableCell>
+                    <TableCell className="text-sm max-w-[220px]"><span className="block whitespace-normal break-words line-clamp-4">{r.reason}</span></TableCell>
                     <TableCell className="text-sm">{r.level1ApprovedBy || '-'}</TableCell>
+                    <TableCell className="text-sm">{l2ApproverLabel(r)}</TableCell>
                     <TableCell>
-                      <div className="flex gap-1">
-                        <Button size="sm" className="h-7 text-xs" disabled={level2Mutation.isPending}
-                          onClick={() => level2Mutation.mutate({ id: r.id, status: 'approved' })}
-                          data-testid={`button-approve-l2-${r.id}`}
-                        ><CheckCircle className="w-3 h-3 mr-1" />Approve</Button>
-                        <Button size="sm" variant="destructive" className="h-7 text-xs" disabled={level2Mutation.isPending}
-                          onClick={() => level2Mutation.mutate({ id: r.id, status: 'rejected' })}
-                          data-testid={`button-reject-l2-${r.id}`}
-                        ><XCircle className="w-3 h-3 mr-1" />Reject</Button>
-                      </div>
+                      {isCurrentL2Approver(r) ? (
+                        <div className="flex gap-1">
+                          <Button size="sm" className="h-7 text-xs" disabled={level2Mutation.isPending}
+                            onClick={() => level2Mutation.mutate({ id: r.id, status: 'approved' })}
+                            data-testid={`button-approve-l2-${r.id}`}
+                          ><CheckCircle className="w-3 h-3 mr-1" />Approve</Button>
+                          <Button size="sm" variant="destructive" className="h-7 text-xs" disabled={level2Mutation.isPending}
+                            onClick={() => level2Mutation.mutate({ id: r.id, status: 'rejected' })}
+                            data-testid={`button-reject-l2-${r.id}`}
+                          ><XCircle className="w-3 h-3 mr-1" />Reject</Button>
+                        </div>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">Awaiting {l2ApproverLabel(r)}</span>
+                      )}
                     </TableCell>
                   </TableRow>
                 ))}
               </TableBody>
             </Table>
+          </div>
           </CardContent>
         </Card>
       )}
@@ -2706,10 +3012,16 @@ function OnDutyTab({ isAdmin, currentEmployee, isPrivileged, employees }: { isAd
       {isPrivileged && (() => {
         const odTeamIds = isAdmin
           ? null
-          : new Set(employees.filter(e =>
-              e.reportingManagerId === currentEmployee?.employeeCode ||
-              e.hodId === currentEmployee?.employeeCode
-            ).map(e => e.id));
+          : (() => {
+              const ids = new Set<number>();
+              const directReports = employees.filter(e => e.reportingManagerId === currentEmployee?.employeeCode);
+              directReports.forEach(dr => {
+                ids.add(dr.id);
+                employees.filter(e => e.reportingManagerId === dr.employeeCode).forEach(sr => ids.add(sr.id));
+              });
+              employees.filter(e => e.hodId === currentEmployee?.employeeCode).forEach(e => ids.add(e.id));
+              return ids;
+            })();
         const allOdHistory = (odRequests || [])
           .filter((r: any) => r.employeeId !== currentEmployee?.id && (odTeamIds === null || odTeamIds.has(r.employeeId)))
           .sort((a: any, b: any) => (b.startDate || b.date || '').localeCompare(a.startDate || a.date || ''));
@@ -2717,10 +3029,28 @@ function OnDutyTab({ isAdmin, currentEmployee, isPrivileged, employees }: { isAd
         return (
           <Card>
             <CardHeader>
-              <CardTitle className="text-base">All Employees OD History</CardTitle>
-              <p className="text-xs text-muted-foreground">On Duty requests from all reportees / employees you manage.</p>
+              <div className="flex items-center justify-between">
+                <div>
+                  <CardTitle className="text-base">All Employees OD History</CardTitle>
+                  <p className="text-xs text-muted-foreground">On Duty requests from all reportees / employees you manage.</p>
+                </div>
+                <Button size="sm" variant="outline" className="h-8 text-xs gap-1 shrink-0" onClick={() => {
+                  const headers = ['Employee', 'Code', 'Date', 'Type', 'Location', 'Reason', 'L1 Status', 'L1 By', 'L2 Status', 'L2 By', 'Status'];
+                  const rows = allOdHistory.map((r: any) => [
+                    r.employeeName || '', r.employeeCode || '', r.startDate || r.date || '', (r.odType || 'full_day').replace('_', ' '), r.location || '', r.reason || '',
+                    r.level1Status || '',
+                    (r.level1Status === 'approved' || r.level1Status === 'rejected') ? (empName(findEmpByCodeOrId(r.level1ApprovedBy)) || r.level1ApprovedBy || '') : `Awaiting ${l1ApproverLabel(r)}`,
+                    r.level2Status || '',
+                    (r.level2Status === 'approved' || r.level2Status === 'rejected') ? (empName(findEmpByCodeOrId(r.level2ApprovedBy)) || r.level2ApprovedBy || '') : (r.level1Status === 'approved' ? `Awaiting ${l2ApproverLabel(r)}` : ''),
+                    r.status || ''
+                  ]);
+                  const csv = [headers, ...rows].map(r => r.map((v: any) => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
+                  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'od_all_employees.csv'; a.click();
+                }}><Download className="w-3 h-3" /> Export CSV</Button>
+              </div>
             </CardHeader>
             <CardContent>
+              <div className="max-h-80 overflow-y-auto">
               <Table>
                 <TableHeader>
                   <TableRow>
@@ -2735,7 +3065,7 @@ function OnDutyTab({ isAdmin, currentEmployee, isPrivileged, employees }: { isAd
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {allOdHistory.map((r) => (
+                  {allOdHistory.map((r: any) => (
                     <TableRow key={r.id}>
                       <TableCell>
                         <div className="text-sm font-medium">{r.employeeName}</div>
@@ -2744,18 +3074,42 @@ function OnDutyTab({ isAdmin, currentEmployee, isPrivileged, employees }: { isAd
                       <TableCell className="text-sm">{r.startDate || r.date}{r.endDate && r.endDate !== r.startDate ? ` → ${r.endDate}` : ''}</TableCell>
                       <TableCell className="text-sm capitalize">{(r.odType || 'full_day').replace('_', ' ')}</TableCell>
                       <TableCell className="text-sm">{r.location || '-'}</TableCell>
-                      <TableCell className="text-sm max-w-[150px] truncate" title={r.reason}>{r.reason}</TableCell>
-                      <TableCell><Badge className={r.level1Status === 'approved' ? 'bg-green-100 text-green-700' : r.level1Status === 'rejected' ? 'bg-red-100 text-red-700' : 'bg-yellow-100 text-yellow-700'}>{r.level1Status === 'approved' ? 'Approved' : r.level1Status === 'rejected' ? 'Rejected' : 'Pending'}</Badge></TableCell>
-                      <TableCell><Badge className={r.level2Status === 'approved' ? 'bg-green-100 text-green-700' : r.level2Status === 'rejected' ? 'bg-red-100 text-red-700' : 'bg-yellow-100 text-yellow-700'}>{r.level2Status === 'approved' ? 'Approved' : r.level2Status === 'rejected' ? 'Rejected' : 'Pending'}</Badge></TableCell>
-                      <TableCell><Badge className={r.status === 'approved' ? 'bg-green-100 text-green-700' : r.status === 'rejected' ? 'bg-red-100 text-red-700' : r.status === 'cancelled' ? 'bg-slate-100 text-slate-700' : 'bg-yellow-100 text-yellow-700'}>{r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : r.status === 'cancelled' ? 'Cancelled' : 'Pending'}</Badge></TableCell>
+                      <TableCell className="text-sm max-w-[220px]" title={r.reason}><span className="block whitespace-normal break-words line-clamp-4">{r.reason}</span></TableCell>
+                      <TableCell>
+                        <Badge className={r.level1Status === 'approved' ? 'bg-green-100 text-green-700' : r.level1Status === 'rejected' ? 'bg-red-100 text-red-700' : 'bg-yellow-100 text-yellow-700'}>
+                          {r.level1Status === 'approved' ? 'Approved' : r.level1Status === 'rejected' ? 'Rejected' : 'Pending'}
+                        </Badge>
+                        <p className="text-[10px] text-muted-foreground mt-0.5 whitespace-nowrap">
+                          {(r.level1Status === 'approved' || r.level1Status === 'rejected')
+                            ? `by ${empName(findEmpByCodeOrId(r.level1ApprovedBy)) || r.level1ApprovedBy || '-'}`
+                            : `Awaiting ${l1ApproverLabel(r)}`}
+                        </p>
+                      </TableCell>
+                      <TableCell>
+                        <Badge className={r.level2Status === 'approved' ? 'bg-green-100 text-green-700' : r.level2Status === 'rejected' ? 'bg-red-100 text-red-700' : 'bg-yellow-100 text-yellow-700'}>
+                          {r.level2Status === 'approved' ? 'Approved' : r.level2Status === 'rejected' ? 'Rejected' : 'Pending'}
+                        </Badge>
+                        <p className="text-[10px] text-muted-foreground mt-0.5 whitespace-nowrap">
+                          {(r.level2Status === 'approved' || r.level2Status === 'rejected')
+                            ? `by ${empName(findEmpByCodeOrId(r.level2ApprovedBy)) || r.level2ApprovedBy || '-'}`
+                            : r.level1Status === 'approved' ? `Awaiting ${l2ApproverLabel(r)}` : '-'}
+                        </p>
+                      </TableCell>
+                      <TableCell>
+                        <Badge className={r.status === 'approved' ? 'bg-green-100 text-green-700' : r.status === 'rejected' ? 'bg-red-100 text-red-700' : r.status === 'cancelled' ? 'bg-slate-100 text-slate-700' : 'bg-yellow-100 text-yellow-700'}>
+                          {r.status === 'approved' ? 'Approved' : r.status === 'rejected' ? 'Rejected' : r.status === 'cancelled' ? 'Cancelled' : 'Pending'}
+                        </Badge>
+                      </TableCell>
                     </TableRow>
                   ))}
                 </TableBody>
               </Table>
+              </div>
             </CardContent>
           </Card>
         );
       })()}
+
       <Card>
         <CardHeader>
           <CardTitle className="text-base flex items-center gap-2"><Info className="w-4 h-4" />On Duty Policy</CardTitle>
@@ -2786,8 +3140,12 @@ function AttendanceBulkUploadTab() {
   const [results, setResults] = useState<any[] | null>(null);
   const [loading, setLoading] = useState(false);
 
+  const TEMPLATE_HEADERS = "employee_code,date,check_in,check_out,status,notes";
+  const TEMPLATE_EXAMPLE = "EMP001,2026-06-01,09:30,18:30,present,\nEMP002,2026-06-01,,,absent,";
+  const STATUS_OPTIONS = ["present", "absent", "half_day", "on_duty", "leave", "weekly_off", "holiday"];
+
   function downloadTemplate() {
-    const csv = "employee_code,date,check_in,check_out,status,notes\nEMP001,2026-06-01,09:30,18:30,present,\nEMP002,2026-06-02,,,absent,";
+    const csv = TEMPLATE_HEADERS + "\n" + TEMPLATE_EXAMPLE;
     const blob = new Blob([csv], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -2807,12 +3165,13 @@ function AttendanceBulkUploadTab() {
     }).filter(r => r.employeeCode && r.date);
   }
 
-  function handleFile(e: any) {
+  function handleFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    setFileName(file.name); setResults(null);
+    setFileName(file.name);
+    setResults(null);
     const reader = new FileReader();
-    reader.onload = (ev: any) => { setRows(parseCSV(ev.target?.result as string)); };
+    reader.onload = ev => { setRows(parseCSV(ev.target?.result as string)); };
     reader.readAsText(file);
   }
 
@@ -2826,35 +3185,53 @@ function AttendanceBulkUploadTab() {
       toast({ title: `Done: ${data.success} succeeded, ${data.errors} failed` });
     } catch (e: any) {
       toast({ title: "Upload failed", description: e.message, variant: "destructive" });
-    } finally { setLoading(false); }
+    } finally {
+      setLoading(false);
+    }
   }
 
   return (
     <div className="space-y-4">
       <Card>
         <CardHeader>
-          <CardTitle className="text-base">Attendance Bulk Upload</CardTitle>
-          <p className="text-xs text-muted-foreground">Upload a CSV to create or update attendance records. Check-in/out in IST 24h (HH:MM). Existing records for same employee+date are updated.</p>
+          <CardTitle className="text-base flex items-center gap-2">
+            Attendance Bulk Upload
+          </CardTitle>
+          <p className="text-xs text-muted-foreground">Upload a CSV file to create or update attendance records. Times should be in IST (HH:MM 24h format). Existing records for the same employee+date will be updated.</p>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="flex items-center gap-3">
             <Button variant="outline" size="sm" onClick={downloadTemplate}>Download CSV Template</Button>
             <span className="text-xs text-muted-foreground">Columns: employee_code, date, check_in, check_out, status, notes</span>
           </div>
-          <div className="text-xs text-muted-foreground"><strong>Status values:</strong> present · absent · half_day · on_duty · leave · weekly_off · holiday</div>
+          <div className="text-xs text-muted-foreground">
+            <strong>Status values:</strong> {STATUS_OPTIONS.join(" · ")}
+          </div>
           <div className="flex items-center gap-3">
             <label className="cursor-pointer">
               <input type="file" accept=".csv" className="hidden" onChange={handleFile} />
-              <span className="inline-flex items-center gap-2 px-3 py-2 rounded border border-input bg-background text-sm hover:bg-accent cursor-pointer">Choose CSV File</span>
+              <span className="inline-flex items-center gap-2 px-3 py-2 rounded border border-input bg-background text-sm hover:bg-accent cursor-pointer">
+                Choose CSV File
+              </span>
             </label>
             {fileName && <span className="text-sm text-muted-foreground">{fileName} — {rows.length} row(s)</span>}
           </div>
+
           {rows.length > 0 && !results && (
             <div className="space-y-3">
               <p className="text-sm font-medium">Preview ({rows.length} rows)</p>
               <div className="overflow-x-auto rounded border">
                 <Table>
-                  <TableHeader><TableRow><TableHead>Emp Code</TableHead><TableHead>Date</TableHead><TableHead>Check In</TableHead><TableHead>Check Out</TableHead><TableHead>Status</TableHead><TableHead>Notes</TableHead></TableRow></TableHeader>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Employee Code</TableHead>
+                      <TableHead>Date</TableHead>
+                      <TableHead>Check In</TableHead>
+                      <TableHead>Check Out</TableHead>
+                      <TableHead>Status</TableHead>
+                      <TableHead>Notes</TableHead>
+                    </TableRow>
+                  </TableHeader>
                   <TableBody>
                     {rows.slice(0, 20).map((r, i) => (
                       <TableRow key={i}>
@@ -2870,9 +3247,12 @@ function AttendanceBulkUploadTab() {
                 </Table>
               </div>
               {rows.length > 20 && <p className="text-xs text-muted-foreground">Showing first 20 of {rows.length} rows</p>}
-              <Button onClick={handleSubmit} disabled={loading}>{loading ? "Uploading..." : `Upload ${rows.length} Records`}</Button>
+              <Button onClick={handleSubmit} disabled={loading}>
+                {loading ? "Uploading..." : `Upload ${rows.length} Records`}
+              </Button>
             </div>
           )}
+
           {results && (
             <div className="space-y-3">
               <div className="flex items-center gap-3">
@@ -2883,12 +3263,20 @@ function AttendanceBulkUploadTab() {
               {results.some(r => !r.success) && (
                 <div className="overflow-x-auto rounded border">
                   <Table>
-                    <TableHeader><TableRow><TableHead>Emp Code</TableHead><TableHead>Date</TableHead><TableHead>Error</TableHead></TableRow></TableHeader>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Employee Code</TableHead>
+                        <TableHead>Date</TableHead>
+                        <TableHead>Action</TableHead>
+                        <TableHead>Error</TableHead>
+                      </TableRow>
+                    </TableHeader>
                     <TableBody>
                       {results.filter(r => !r.success).map((r, i) => (
                         <TableRow key={i}>
                           <TableCell className="text-sm">{r.employeeCode}</TableCell>
                           <TableCell className="text-sm">{r.date}</TableCell>
+                          <TableCell><Badge className="bg-red-100 text-red-700">Failed</Badge></TableCell>
                           <TableCell className="text-sm text-red-600">{r.error}</TableCell>
                         </TableRow>
                       ))}

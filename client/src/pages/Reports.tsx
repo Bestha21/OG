@@ -139,8 +139,8 @@ const KNOWN_LABELS: Record<string, { label: string; category: string }> = {
   projectId: { label: "Project ID", category: "Work" },
   noticeBuyoutPayments: { label: "Notice Buyout Payments", category: "Compensation" },
   date: { label: "Date", category: "Date" },
-  checkIn: { label: "Check In", category: "Time" },
-  checkOut: { label: "Check Out", category: "Time" },
+  checkIn: { label: "Check In Time", category: "Time" },
+  checkOut: { label: "Check Out Time", category: "Time" },
   workHours: { label: "Work Hours", category: "Time" },
   overtime: { label: "Overtime", category: "Time" },
   checkInLocation: { label: "Check-in Location", category: "Location" },
@@ -342,16 +342,100 @@ export default function Reports() {
     queryKey: ["/api/leave-types"],
   });
 
+  const { data: odRequestsData } = useQuery<any[]>({
+    queryKey: ["/api/attendance/od-requests"],
+  });
+
   const [customDataSource, setCustomDataSource] = useState("employees");
   const [selectedColumns, setSelectedColumns] = useState<Set<string>>(new Set());
   const [customDateFrom, setCustomDateFrom] = useState("");
   const [customDateTo, setCustomDateTo] = useState("");
   const [columnSearch, setColumnSearch] = useState("");
 
+  // Attendance-sheet style status label: leaves show the leave type, OD and
+  // regularization are called out explicitly (mirrors the Attendance page).
+  const LEAVE_TYPE_NAMES: Record<string, { name: string; code: string }> = {
+    earned: { name: 'Earned Leave', code: 'EL' },
+    casual: { name: 'Casual Leave', code: 'CL' },
+    sick: { name: 'Sick Leave', code: 'SL' },
+    bereavement: { name: 'Bereavement Leave', code: 'BL' },
+    paternity: { name: 'Paternity Leave', code: 'PL' },
+    maternity: { name: 'Maternity Leave', code: 'ML' },
+    general: { name: 'General Leave', code: 'GL' },
+    comp_off: { name: 'Comp Off', code: 'CO' },
+    lop: { name: 'Loss of Pay', code: 'LWP' },
+  };
+  const leaveLabel = useCallback((lv: any, isHalf: boolean) => {
+    const t = LEAVE_TYPE_NAMES[(lv.leaveType || '').toLowerCase()];
+    const code = t ? t.code : (lv.leaveType || '');
+    return isHalf ? `HD(${code})` : code;
+  }, []);
+  const attendanceStatusLabel = useCallback((rec: any) => {
+    const status = (rec.status || '').toLowerCase();
+    // Approved leave on this date always wins (mirrors the attendance sheet),
+    // even if the punch record says present/late — e.g. a half-day sick leave.
+    const lv = (leaveRequests || []).find((l: any) =>
+      l.employeeId === rec.employeeId && l.status === 'approved' &&
+      rec.date >= l.startDate && rec.date <= l.endDate
+    );
+    if (lv) {
+      const isHalf = parseFloat(String(lv.days || '1')) === 0.5 || status.startsWith('half');
+      return leaveLabel(lv, isHalf);
+    }
+    if (status === 'leave' || status === 'half_day' || status === 'half-day') {
+      if (status.startsWith('half')) return 'Half Day (HD)';
+      return 'On Leave';
+    }
+    if (status === 'regularized' || (rec.regularizationStatus === 'approved' && status !== 'on_duty')) return 'Present (Regularized)';
+    if (status === 'on_duty') return 'On Duty (OD)';
+    if (status === 'present') return 'Present';
+    if (status === 'late' || status === 'late_deducted') return 'Present (Late)';
+    if (status === 'absent') return rec.checkIn && !rec.checkOut ? 'Missed Punch' : 'Absent';
+    if (status === 'holiday') return 'Holiday';
+    if (status === 'weekend' || status === 'weekly_off' || status === 'weeklyoff') return 'Weekly Off';
+    return rec.status || '';
+  }, [leaveRequests, leaveLabel]);
+
+  // Synthetic attendance rows for approved leave days (full-day EL/CL/SL/BL/PL/ML/GL
+  // or LOP/LWP) that have NO attendance record — so the custom attendance report
+  // includes every leave day, not just days with punches. Sundays and 2nd/4th
+  // Saturdays are skipped (weekly offs).
+  const syntheticLeaveRows = useMemo(() => {
+    const existing = new Set((attendanceData || []).map((a: any) => `${a.employeeId}|${a.date}`));
+    const rows: any[] = [];
+    const isWeeklyOff = (d: Date) => {
+      const dow = d.getDay();
+      if (dow === 0) return true;
+      if (dow === 6) { const wk = Math.ceil(d.getDate() / 7); return wk === 2 || wk === 4; }
+      return false;
+    };
+    for (const lv of (leaveRequests || [])) {
+      if (lv.status !== 'approved' || !lv.startDate || !lv.endDate) continue;
+      const isHalf = parseFloat(String(lv.days || '1')) === 0.5;
+      const start = new Date(lv.startDate + 'T00:00:00');
+      const end = new Date(lv.endDate + 'T00:00:00');
+      for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
+        const dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        if (isWeeklyOff(d)) continue;
+        if (existing.has(`${lv.employeeId}|${dateStr}`)) continue;
+        rows.push({
+          employeeId: lv.employeeId,
+          date: dateStr,
+          checkIn: null,
+          checkOut: null,
+          workHours: '',
+          status: leaveLabel(lv, isHalf),
+          __synthetic: true,
+        });
+      }
+    }
+    return rows;
+  }, [attendanceData, leaveRequests, leaveLabel]);
+
   const rawSourceData = useMemo(() => {
-    const empMap = new Map();
+    const empMap = new Map<number, any>();
     employees?.forEach(e => empMap.set(e.id, e));
-    const enrichEmp = (rec) => {
+    const enrichEmp = (rec: any) => {
       const emp = empMap.get(rec.employeeId);
       return {
         employeeName: emp ? `${emp.firstName} ${emp.lastName || ''}`.trim() : '',
@@ -362,7 +446,14 @@ export default function Reports() {
     };
     switch (customDataSource) {
       case "employees": return employees || [];
-      case "attendance": return (attendanceData || []).map(enrichEmp);
+      case "attendance": return [...(attendanceData || []), ...syntheticLeaveRows].map(rec => {
+        const { __synthetic, ...clean } = rec;
+        return {
+          ...enrichEmp(clean),
+          location: empMap.get(rec.employeeId)?.location || '',
+          status: __synthetic ? rec.status : attendanceStatusLabel(rec),
+        };
+      });
       case "leaves": return (leaveRequests || []).map(enrichEmp);
       case "payroll": return (payrollRecords || []).map(enrichEmp);
       case "expenses": return (expenses || []).map(enrichEmp);
@@ -372,7 +463,7 @@ export default function Reports() {
       });
       default: return [];
     }
-  }, [customDataSource, employees, attendanceData, leaveRequests, payrollRecords, expenses, assetsData]);
+  }, [customDataSource, employees, attendanceData, leaveRequests, payrollRecords, expenses, assetsData, attendanceStatusLabel, syntheticLeaveRows]);
 
   const availableColumns = useMemo(() => buildColumnsFromData(rawSourceData), [rawSourceData]);
 
@@ -438,7 +529,16 @@ export default function Reports() {
           departmentId: deptMap.get(emp.departmentId!) || emp.departmentId || '',
         }));
       case "attendance":
-        return (attendanceData || []).map(resolveEmployee);
+        return [...(attendanceData || []), ...syntheticLeaveRows]
+          .map(rec => {
+            const { __synthetic, ...clean } = rec;
+            return {
+              ...resolveEmployee(clean),
+              location: empMap.get(rec.employeeId)?.location || '',
+              status: __synthetic ? rec.status : attendanceStatusLabel(rec),
+            };
+          })
+          .sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.employeeCode).localeCompare(String(b.employeeCode)));
       case "leaves":
         return (leaveRequests || []).map(resolveEmployee);
       case "payroll":
@@ -458,7 +558,7 @@ export default function Reports() {
       default:
         return [];
     }
-  }, [customDataSource, employees, departments, attendanceData, leaveRequests, payrollRecords, expenses, assetsData]);
+  }, [customDataSource, employees, departments, attendanceData, leaveRequests, payrollRecords, expenses, assetsData, attendanceStatusLabel, syntheticLeaveRows]);
 
   const PRIMARY_DATE_FIELD: Record<string, string> = {
     employees: "joinDate",
@@ -533,6 +633,11 @@ export default function Reports() {
       cols.forEach(col => {
         let val = rec[col.key];
         if (val === null || val === undefined) val = '';
+        else if (col.key === 'checkIn' || col.key === 'checkOut') {
+          // Time in hrs only (HH:mm), no date part
+          const d = new Date(String(val));
+          val = isNaN(d.getTime()) ? String(val) : `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+        }
         else if (col.key === 'reportingManagerId' || col.key === 'hodId') val = resolveManagerName(val);
         else if (col.key === 'departmentId') { const dept = departments?.find((d: any) => d.id === val); val = dept ? dept.name : val; }
         else if (DATE_KEYS.test(col.key)) val = formatDateVal(val);
@@ -708,7 +813,9 @@ export default function Reports() {
     { id: 17, name: "Late Arrival & Early Departure", module: "Time & Attendance", icon: AlertTriangle, description: "Employees arriving after 09:30 AM or leaving before 06:30 PM", format: "Excel", dataKey: "lateearly", count: (() => { const att = attendanceData || []; return att.filter(a => { if (!a.checkIn) return false; const ci = new Date(a.checkIn); const h = ci.getHours(); const m = ci.getMinutes(); const isLate = h > 9 || (h === 9 && m > 30); const isEarly = a.checkOut ? (() => { const co = new Date(a.checkOut); return co.getHours() < 18 || (co.getHours() === 18 && co.getMinutes() < 30); })() : false; return isLate || isEarly; }).length; })() },
     { id: 18, name: "Present/Absent Tracking", module: "Time & Attendance", icon: UserCheck, description: "Daily present/absent status for all employees with summary", format: "Excel", dataKey: "presentabsent", count: attendanceData?.length || 0 },
     { id: 19, name: "Daily Punching Data", module: "Time & Attendance", icon: Fingerprint, description: "Raw punch-in and punch-out times with work hours per day", format: "Excel", dataKey: "punching", count: attendanceData?.filter(a => a.checkIn).length || 0 },
-  ], [employees, activeEmployees, attendanceData, leaveRequests, payrollRecords, expenses, assetsData, exitRecords, terminatedEmployees, loansData, holidaysData, deptData, leaveBalancesData]);
+    { id: 20, name: "On Duty (OD) Requests", module: "Time & Attendance", icon: ClipboardCheck, description: "All OD requests with dates, type, approval levels, status and remarks", format: "Excel", dataKey: "odrequests", count: odRequestsData?.length || 0 },
+    { id: 21, name: "Regularization Report", module: "Time & Attendance", icon: ClipboardCheck, description: "All regularization requests with approval status and remarks", format: "Excel", dataKey: "regularization", count: (attendanceData || []).filter(a => a.regularizationStatus).length || 0 },
+  ], [employees, activeEmployees, attendanceData, leaveRequests, payrollRecords, expenses, assetsData, exitRecords, terminatedEmployees, loansData, holidaysData, deptData, leaveBalancesData, odRequestsData]);
 
   const filteredReports = useMemo(() => {
     return preBuiltReports.filter(report => {
@@ -737,15 +844,15 @@ export default function Reports() {
     return `${String(d.getDate()).padStart(2,'0')}-${MONTHS_SHORT[d.getMonth()]}-${d.getFullYear()} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
   };
   const fmtTime = (val: any): string => {
-  if (!val) return '';
-  const d = new Date(String(val));
-  if (isNaN(d.getTime())) return String(val);
-  const h = d.getHours();
-  const m = String(d.getMinutes()).padStart(2, '0');
-  const ampm = h >= 12 ? 'PM' : 'AM';
-  const h12 = h % 12 || 12;
-  return `${String(h12).padStart(2,'0')}:${m} ${ampm}`;
-};
+    if (!val) return '';
+    const d = new Date(String(val));
+    if (isNaN(d.getTime())) return String(val);
+    const h = d.getHours();
+    const m = String(d.getMinutes()).padStart(2, '0');
+    const ampm = h >= 12 ? 'PM' : 'AM';
+    const h12 = h % 12 || 12;
+    return `${String(h12).padStart(2,'0')}:${m} ${ampm}`;
+  };
   const fileDate = () => { const n = new Date(); return `${String(n.getDate()).padStart(2,'0')}-${MONTHS_SHORT[n.getMonth()]}-${n.getFullYear()}`; };
   const num = (v: any) => Number(v) || 0;
   const empName = (empId: number) => { const e = employees?.find(x => x.id === empId); return e ? `${e.firstName} ${e.lastName || ''}`.trim() : ''; };
@@ -888,13 +995,13 @@ export default function Reports() {
         const empSummaryMap = new Map<number, {
           present: number; absent: number; halfDay: number; leave: number;
           weekend: number; holiday: number; late: number; totalWorkHours: number;
-          totalOvertime: number; regularized: number; workingDays: number;
+          totalOvertime: number; regularized: number; workingDays: number; onDuty: number;
         }>();
         activeEmployees.forEach(emp => {
           empSummaryMap.set(emp.id, {
             present: 0, absent: 0, halfDay: 0, leave: 0,
             weekend: 0, holiday: 0, late: 0, totalWorkHours: 0,
-            totalOvertime: 0, regularized: 0, workingDays: 0,
+            totalOvertime: 0, regularized: 0, workingDays: 0, onDuty: 0,
           });
         });
         allAtt.forEach(a => {
@@ -904,6 +1011,7 @@ export default function Reports() {
           if (!s) return;
           const status = (a.status || '').toLowerCase();
           if (status === 'present') { s.present++; s.workingDays++; }
+          else if (status === 'on_duty') { s.onDuty++; s.present++; s.workingDays++; }
           else if (status === 'absent') s.absent++;
           else if (status === 'half_day' || status === 'half-day' || status === 'halfday') { s.halfDay++; s.workingDays += 0.5; }
           else if (status === 'leave') s.leave++;
@@ -932,6 +1040,7 @@ export default function Reports() {
             'Cycle': cycleLabel,
             'Cycle Period': cycleDateRange,
             'Present Days': s.present,
+            'OD Days': s.onDuty,
             'Half Days': s.halfDay,
             'Absent Days': s.absent,
             'Leave Days': s.leave,
@@ -1222,15 +1331,17 @@ export default function Reports() {
       case 'leavebalance': {
         const ltMap = new Map((leaveTypesData || []).map((lt: any) => [lt.id, lt.name || lt.leaveType || '']));
         const data = (leaveBalancesData || []).map((lb: any) => ({
-          'Employee Code': empCode(lb.employeeId),
-          'Employee Name': empName(lb.employeeId),
-          'Department': empDept(lb.employeeId),
+          'Employee Code': lb.employeeCode || empCode(lb.employeeId),
+          'Employee Name': lb.employeeName || empName(lb.employeeId),
+          'Department': lb.departmentName || empDept(lb.employeeId),
           'Leave Type': ltMap.get(lb.leaveTypeId) || lb.leaveTypeId || '',
           'Year': lb.year || '',
           'Opening': num(lb.opening),
           'Accrued': num(lb.accrued),
           'Used': num(lb.used),
           'Balance': num(lb.balance),
+          'Arrears': num(lb.arrears),
+          'Total (Balance + Arrears)': num(lb.balance) + num(lb.arrears),
         }));
         return writeReport(data, 'Leave Balances', 'Leave_Balance_Report');
       }
@@ -1294,6 +1405,44 @@ export default function Reports() {
           'Location': a.location || '',
         }));
         return writeReport(data, 'Punching Data', 'Daily_Punching_Data_Report');
+      }
+      case 'odrequests': {
+        const data = (odRequestsData || []).map(od => ({
+          'Employee Code': empCode(od.employeeId),
+          'Employee Name': empName(od.employeeId),
+          'Department': empDept(od.employeeId),
+          'Designation': empDesignation(od.employeeId),
+          'Date': fmtDate(od.date),
+          'OD Type': od.odType || 'full_day',
+          'From Time': od.fromTime || '',
+          'To Time': od.toTime || '',
+          'Location': od.location || '',
+          'Reason': od.reason || '',
+          'Level 1 Status': od.level1Status || '',
+          'Level 1 Remarks': od.level1Remarks || '',
+          'Level 2 Status': od.level2Status || '',
+          'Level 2 Remarks': od.level2Remarks || '',
+          'Overall Status': od.status || '',
+          'Applied On': fmtDate(od.createdAt),
+        }));
+        return writeReport(data, 'OD Requests', 'On_Duty_Requests_Report');
+      }
+      case 'regularization': {
+        const data = (attendanceData || [])
+          .filter(a => a.regularizationStatus)
+          .map(a => ({
+            'Employee Code': empCode(a.employeeId),
+            'Employee Name': empName(a.employeeId),
+            'Department': empDept(a.employeeId),
+            'Date': fmtDate(a.date),
+            'Original Status': a.status || '',
+            'Regularization Reason': a.regularizationReason || '',
+            'Regularization Status': a.regularizationStatus || '',
+            'Check In': a.checkIn ? fmtDateTime(a.checkIn) : '-',
+            'Check Out': a.checkOut ? fmtDateTime(a.checkOut) : '-',
+            'Work Hours': a.workHours || '',
+          }));
+        return writeReport(data, 'Regularization', 'Regularization_Report');
       }
       default:
         toast({ title: "Coming soon", description: "This report type will be available soon" });

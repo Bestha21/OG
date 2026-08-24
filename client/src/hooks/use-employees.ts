@@ -19,6 +19,18 @@ export function useEmployees() {
   });
 }
 
+export function useCurrentEmployee() {
+  return useQuery({
+    queryKey: ["/api/me/employee"],
+    queryFn: async () => {
+      const res = await fetch("/api/me/employee", { credentials: "include" });
+      if (res.status === 404) return null;
+      if (!res.ok) throw new Error("Failed to fetch current employee");
+      return api.employees.get.responses[200].parse(await res.json());
+    },
+  });
+}
+
 export function useAllEmployees() {
   return useQuery({
     queryKey: [api.employees.list.path, "all"],
@@ -53,7 +65,14 @@ export function useCreateEmployee() {
         body: JSON.stringify(data),
         credentials: "include",
       });
-      if (!res.ok) throw new Error("Failed to create employee");
+      if (!res.ok) {
+        let message = "Failed to create employee";
+        try {
+          const body = await res.json();
+          if (body?.message) message = body.message;
+        } catch {}
+        throw new Error(message);
+      }
       return api.employees.create.responses[201].parse(await res.json());
     },
     onSuccess: () => {
